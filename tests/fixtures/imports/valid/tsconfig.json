@@ -1,0 +1,1 @@
+{"compilerOptions":{"module":"NodeNext","paths":{"@contracts":["./src/contracts/index.ts"]}},"include":["src/**/*.ts","plugins/**/*.ts","web/**/*.ts"]}

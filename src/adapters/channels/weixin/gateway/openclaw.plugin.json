@@ -1,0 +1,7 @@
+{
+  "id": "doself-weixin-bridge",
+  "name": "DoSelf Weixin Bridge",
+  "description": "Hands a bound Weixin private conversation to the local DoSelf inbox.",
+  "activation": { "onStartup": true },
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+}

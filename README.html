@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#eaf0ef">
+  <title>DoSelf · 本机阅读收藏</title>
+  <style>
+    :root {
+      --paper: #eaf0ef;
+      --white: #f9fbfa;
+      --ink: #162f33;
+      --muted: #4b6467;
+      --line: #cbd9d7;
+      --pine: #135e57;
+      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    .shell { width: min(980px, calc(100% - 44px)); margin: auto; }
+    header { background: var(--white); border-bottom: 1px solid var(--line); }
+    header .shell { display: flex; justify-content: space-between; align-items: center; min-height: 60px; gap: 12px; }
+    header a { font-size: .88rem; }
+    header strong { letter-spacing: -.025em; font-size: 1.18rem; }
+    a { color: var(--pine); text-underline-offset: .2em; }
+    :focus-visible { outline: 2px solid var(--pine); outline-offset: 4px; }
+    h1, h2 { font-family: Georgia, "Noto Serif CJK SC", "Songti SC", SimSun, serif; }
+    h1 { font-size: clamp(2.8rem, 9.5vw, 6.6rem); margin: 0; line-height: 1.03; letter-spacing: -.045em; }
+    h2 { font-size: clamp(1.38rem, 4vw, 2rem); margin: 0 0 .65rem; }
+    p { line-height: 1.7; margin: .5rem 0 1rem; }
+    .hero { padding: clamp(40px, 8vw, 85px) 0 38px; }
+    .hero p { color: var(--muted); max-width: 51ch; font-size: 1.08rem; margin: 1.25rem 0; }
+    .button { display: inline-block; text-decoration: none; color: white; background: var(--pine); border-radius: 6px; padding: .68rem 1rem; font-weight: 700; }
+    .button:hover { background: #0f4f4a; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 16px; padding-bottom: 22px; }
+    section { border: 1px solid var(--line); padding: 23px; background: var(--white); border-radius: 6px; }
+    .main { border-left: 5px solid var(--pine); }
+    .full { grid-column: 1 / -1; }
+    pre { margin: 1rem 0; padding: 14px 16px; border-radius: 5px; overflow: auto; background: #e5eeeb; }
+    code { font: .9em/1.65 "Cascadia Mono", Consolas, monospace; }
+    ol { padding-left: 1.35rem; margin: .8rem 0 0; }
+    li + li { margin-top: .55rem; }
+    .notes { padding: 0 0 34px; font-size: .88rem; color: var(--muted); }
+    @media (max-width: 620px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+  </style>
+</head>
+<body>
+  <header><div class="shell"><strong>DoSelf</strong><a href="docs/verification.md">验收记录 ↗</a></div></header>
+  <main class="shell">
+    <div class="hero">
+      <h1>阅读收藏</h1>
+      <p>DoSelf 是本地单用户 Agent 基础设施。阅读页可以收录公众号文章、更新卡兹克的 AIHOT 精选新闻，并把收藏、稍后读和已读状态留在本机。网页和命令行共用运行记录。</p>
+      <a class="button" href="http://127.0.0.1:4786/reading">打开本机阅读页 ↗</a>
+    </div>
+    <div class="layout">
+      <section class="main">
+        <h2>在 Windows 启动</h2>
+        <p>准备 Node.js 24.12.0、npm 和 Python 3.11。从 PowerShell 进入项目目录。</p>
+        <pre><code>git clone https://github.com/zhuzhipeng-123/doself.git
+Set-Location doself
+npm ci
+npm run build
+npm run start</code></pre>
+        <p>打开终端打印的地址。默认是 <a href="http://127.0.0.1:4786/reading">127.0.0.1:4786/reading</a>，按 Ctrl+C 停止服务。</p>
+      </section>
+      <section>
+        <h2>试一篇文章</h2>
+        <ol>
+          <li>点「运行」更新 AIHOT 精选，从公众号或新闻栏目打开一篇原文。</li>
+          <li>点「收藏」或「稍后读」，切换到对应页面。</li>
+          <li>刷新页面或重启服务，再从收藏页找到它。</li>
+          <li>从「运行记录」查看抓取状态、退出码和产物。</li>
+        </ol>
+      </section>
+      <section class="full">
+        <h2>数据与验证</h2>
+        <p>公众号栏目收录已核验的两篇文章和 AIHOT 精选中有公众号原文的条目，也可以粘贴新的公众号链接。默认数据库为 <code>data/doself.sqlite</code>，旧收藏和历史继续可查。阅读任务模型调用为 0。</p>
+        <pre><code>npm test
+npm run typecheck
+npm run test:e2e -- --grep T03</code></pre>
+        <p>浏览器测试默认使用 Microsoft Edge。本地用例独立运行。若要同时验证公开信源与原文，设置 <code>$env:DOSELF_LIVE_TEST='1'</code> 后重跑浏览器命令。</p>
+        <p>本机已安装 DSH 0.1.0-rc.6 和 Codex 0.130.0 时，可验证工坊换执行器和续跑。模型响应由替身提供。若 Codex 未安装在默认 npm 路径，可用 <code>DOSELF_CODEX_TEST_EXE</code> 指定原生程序。</p>
+        <pre><code>$env:DOSELF_CODEX_TEST='1'
+npm test -- tests/T15/harness-switch.test.ts</code></pre>
+      </section>
+      <section class="full">
+        <h2>从命令行运行</h2>
+        <p>启动本机服务后，从另一个终端执行。运行、收藏和能力检查都能在网页回查。</p>
+        <pre><code>npm run cli -- reading run --wait
+npm run cli -- reading list --section saved
+npm run cli -- run get &lt;runId&gt;
+npm run cli -- capabilities list --kind cli
+npm run cli -- capabilities check fetch-feed@1 --wait
+npm run cli -- backup create .\data\archive-01
+npm run cli -- backup restore .\data\archive-01 .\data\recovered-01</code></pre>
+        <p>恢复命令需要目标目录尚未创建。恢复完成后，设置 <code>DOSELF_DB</code> 指向该目录内的 <code>doself.sqlite</code> 即可用副本启动。</p>
+        <p>如需备份本机待转发消息，在创建归档时加 <code>--include-channel-spools</code>，并配置 <code>DOSELF_FEISHU_SPOOL</code> 或 <code>DOSELF_WEIXIN_SPOOL_FILE</code>。清单列出每份快照及未确认投递，恢复时逐一校验。模型凭证和原生程序目录需在恢复环境重新配置。</p>
+      </section>
+      <section class="full">
+        <h2>接入本机自动化任务</h2>
+        <p>在同一目录保存 <code>tasks.json</code> 和 <code>double.mjs</code>。清单填写 <code>{"modules":["double.mjs"]}</code>，模块通过现有任务页、命令行与运行记录使用。</p>
+        <pre><code>export default {
+  plugin: {
+    manifest: { id: 'local-math', version: '1.0.0', apiMajor: 1, entry: 'double.mjs',
+      provides: ['math.double@1'], requires: [], grants: [], ownedResources: [] },
+    activate(scope) { scope.provide('math.double@1', value =&gt; value * 2); }
+  },
+  tasks: [{ id: 'double', input: 21,
+    spec: { title: '计算双倍', kind: 'automation', timezone: 'Asia/Singapore', modelBudget: 0,
+      steps: [{ id: 'double', kind: 'deterministic', capability: 'math.double@1' }] } }]
+};</code></pre>
+        <p>启动前在 PowerShell 设置清单路径。服务启动后，从另一个终端运行任务并查看终态结果 <code>42</code>。</p>
+        <pre><code>$env:DOSELF_TASK_MODULES_FILE='.\data\tasks.json'
+npm run start</code></pre>
+        <pre><code>npm run cli -- tasks list
+npm run cli -- tasks run double --wait</code></pre>
+        <p>模块及其依赖以 DoSelf 的本机权限执行，请使用可信、短时、无副作用的实现。配置输入与结果会写入数据库，请使用非敏感数据。更换同一任务的实现时，先停止旧实例，提升模块版本，再用同一数据库启动。修改清单或移除模块同样在重新启动后生效，旧运行和结果可随时回查。</p>
+      </section>
+      <section class="full">
+        <h2>任务、免费活动和记忆</h2>
+        <ul>
+          <li>在「任务」查看当前任务的运行配置、启停状态和最近运行记录。</li>
+          <li>在「免费活动」查看活动刊期、官方公告、条目反馈和运行证据。活动清单从 <code>DOSELF_OFFERS_FILE</code> 加载，<code>DOSELF_BRIEFING_HOUR</code> 设置活动的每日运行小时。</li>
+          <li>免费活动可在 <code>DOSELF_OFFERS_FILE</code> 中配置 <code>officialDomains</code>、<code>minimumByUnit</code>、<code>modelIds</code>、<code>region</code> 与 <code>sources</code>。来源支持官方 JSON、官方页面引句和线索 JSON。账户探针用 <code>DOSELF_OFFER_MODEL_FILE</code> 指定已授权连接及 <code>accountAlias</code>。免费模式需要同源 <code>quotaEndpoint</code> 回报同账户、模型与活动的额度，并声明拒绝付费。可选 <code>billingEndpoint</code> 回报同请求账单；账单缺失时，费用显示未知。</li>
+          <li>「记忆」可按任务或全局检索、纠正、禁用和恢复。「整理」可按作用域设置启停、定时、历史窗口、低风险合并及人工审阅。<code>DOSELF_DREAM_MODEL_FILE</code> 可指定独立预算和 <code>authorizedMemoryScopes</code>，启用模型仍需在该作用域设置中勾选。</li>
+          <li>「工坊」可先操作声明式候选。模型端点、凭证环境变量引用与预算分别从 <code>DOSELF_STUDIO_MODEL_FILE</code> 和 <code>DOSELF_OFFER_MODEL_FILE</code> 配置。工坊的 <code>harness</code> 可选 <code>direct</code>、<code>dsh</code> 或 <code>codex</code>。Codex 还需设置 <code>codexExecutable</code> 为本机已安装可执行文件的完整路径。更换模型授权时可更新 <code>authorizationEpoch</code>，使后续回合使用新的会话范围。</li>
+          <li>「渠道」可启停桥接，并查看入站缓存、运行、平台回执和本人收件确认。飞书通过 <code>scripts/feishu-bridge.mjs</code> 使用固定的官方 Node SDK <code>1.77.0</code>，可用 <code>DOSELF_FEISHU_SDK_PATH</code> 指向独立安装。微信网关固定 OpenClaw <code>2026.8.1</code>、腾讯插件 <code>3.0.0-beta-1</code> 和独立 Node <code>24.15.0</code>。原生 Windows 无法完成该版本要求的入站目录同步，渠道显示降级。在 WSL 的 Linux 文件系统上，构建本项目后可用 <code>node tests/T08/gateway-loopback.mjs &lt;独立的 node_modules 目录&gt;</code> 复验模拟双向收发。继续使用同一个 Windows 主服务时，WSL 到 Windows 的连接仍待集成。手机收件和主动提醒的状态见 <a href="docs/verification.md">验收清单</a>。</li>
+        </ul>
+      </section>
+      <section class="full">
+        <h2>Windows 候选隔离</h2>
+        <p>安装现有 Node 与 npm 工具链后，编译隔离启动器，并用单独命令生成当前 Windows 的三阶段证明。在项目目录执行下列命令。</p>
+        <pre><code>pwsh -File scripts/build-windows-sandbox.ps1 -OutputDirectory .\data\sandbox-native
+npm run cli -- sandbox readiness .\data\sandbox-native\doself-appcontainer.exe .\data\sandbox-evidence.json</code></pre>
+        <p>通过后，将前两个文件路径分别配置为 <code>DOSELF_SANDBOX_LAUNCHER</code> 与 <code>DOSELF_SANDBOX_EVIDENCE_FILE</code>，再启动服务。隔离版本保留脚本、环境和阶段证据摘要。无法复用原运行时时，仍可查看历史并回退阅读修订。</p>
+      </section>
+    </div>
+    <p class="notes">在工坊用 <code>@</code> 选择阅读任务，可以手动设置每期篇数和收藏优先，查看候选评测后批准发布或回退。「待答」显示任务发出的表单和审批。「运行记录」可查看固定配置、实际轨迹和证据来源，也可取消等待中或运行中的任务。当前阶段状态见 <a href="docs/verification.md">验收清单</a>，项目规则见 <a href="AGENTS.md">AGENTS.md</a>。</p>
+  </main>
+</body>
+</html>

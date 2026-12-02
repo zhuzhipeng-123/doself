@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
+    "jsx": "react-jsx",
+    "types": ["node"],
+    "outDir": "dist",
+    "rootDir": ".",
+    "paths": {
+      "@contracts": ["./src/contracts/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "plugins/**/*.ts", "web/**/*.ts", "web/**/*.tsx", "tests/**/*.ts", "*.config.ts"],
+  "exclude": ["tests/fixtures/imports"]
+}

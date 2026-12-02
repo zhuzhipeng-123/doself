@@ -1,0 +1,10 @@
+/.research/
+/node_modules/
+/dist/
+/data/
+/worktrees/
+/backups/
+/playwright-report/
+/test-results/
+/.env
+/.env.*
