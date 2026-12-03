@@ -5,6 +5,7 @@ import { dreamModelOutputSchema, dreamScopeSchema, dreamSettingsSchema, dreamTas
 import type { DreamPort, DreamRunResult, DreamSettings } from '../contracts/dream.js';
 import type { Lease, Run, Task, TaskSpec } from '../contracts/control.js';
 import type { BudgetLedger } from '../contracts/execution.js';
+import type { ContextAssemblyInput } from '../contracts/context.js';
 import type { MemoryReviewPort } from '../contracts/memory.js';
 import type { Control } from '../control/index.js';
 import type { sqliteDream } from '../adapters/storage/dream.js';
@@ -13,8 +14,11 @@ import { openAiChat } from '../adapters/models/openai-chat.js';
 import { inferDirect } from '../adapters/models/direct.js';
 import { createDreamReview } from '../../plugins/dream/review.js';
 import { assembleContext } from '../../plugins/context/assemble.js';
+import type { contextRevisions } from '../../plugins/context/revisions.js';
 import { dailySlots } from '../../plugins/scheduler/index.js';
 import { localPrincipal, readingTaskId } from '../contracts/reading.js';
+import type { ModelProvider, TaskModelPolicy } from '../contracts/models.js';
+import { permittedModel, selectConnection } from './model-routing.js';
 
 const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const taskId = (scope: string) => scope === readingTaskId ? dreamTaskId : `dream-scope-${sha(scope).slice(0, 28)}`;
@@ -23,12 +27,20 @@ const bindingSchema = z.strictObject({ scope: dreamScopeSchema, settings: dreamS
 
 export function composeDreaming(options: {
   control: Control; listTasks: () => Task[]; hasTask: (id: string) => boolean; store: ReturnType<typeof sqliteDream>;
-  memory: MemoryReviewPort; budget: BudgetLedger; profile?: DreamModelConfig; now: () => number;
+  memory: MemoryReviewPort; budget: BudgetLedger; profiles: DreamModelConfig[]; now: () => number;
+  policy: (taskId: string) => TaskModelPolicy; defaultProvider?: ModelProvider;
+  context?: ReturnType<typeof contextRevisions>;
   readingDailyHour?: number; readingAutoMerge?: boolean; onError: (error: unknown) => void;
 }) {
-  const { control, store, memory, budget, profile, now } = options;
-  const model = profile && openAiChat(profile.connection);
-  const profileRef = profile ? sha(profile) : null;
+  const { control, store, memory, budget, now } = options;
+  const models = options.profiles.map(profile => ({ profile, connection: profile.connection, model: openAiChat(profile.connection), ref: sha(profile) }));
+  function select(scope: string, frozen?: string) {
+    const id = taskId(scope);
+    const policy = options.policy(id);
+    const authorized = models.filter(item => item.profile.authorizedMemoryScopes.includes(scope) && item.model.configured());
+    return frozen ? authorized.find(item => item.ref === frozen && permittedModel(policy, item.connection)) :
+      selectConnection(policy, authorized, options.defaultProvider);
+  }
   const at = () => new Date(now()).toISOString();
   const defaults = (scope: string): DreamSettings => ({ enabled: true, useModel: false,
     autoMerge: scope === readingTaskId && Boolean(options.readingAutoMerge), dailyHour: scope === readingTaskId ? options.readingDailyHour ?? null : null,
@@ -47,14 +59,14 @@ export function composeDreaming(options: {
       readGlobal: scope === 'global', writeGlobal: scope === 'global' }, at);
   }
 
-  function available(scope: string) { return Boolean(model?.configured() && profile?.authorizedMemoryScopes.includes(scope)); }
+  function available(scope: string) { return Boolean(select(scope)); }
 
   function executionSpec(scope: string, settings: DreamSettings): TaskSpec {
     return { title: scope === readingTaskId ? '阅读记忆整理' : scope === 'global' ? '全局记忆整理'
       : `${control.taskRevision(scope, control.task(scope).revision).title.slice(0, 180)} · 记忆整理`,
       kind: settings.useModel ? 'agent' : 'automation', timezone: settings.timezone, modelBudget: settings.useModel ? 1 : 0,
       steps: [{ id: 'review', kind: settings.useModel ? 'model' : 'deterministic', capability: 'dream-review@1' }],
-      settings: { dream: { scope, settings, profileRef: settings.useModel ? profileRef : null } } };
+      settings: { dream: { scope, settings, profileRef: settings.useModel ? select(scope)?.ref ?? null : null } } };
   }
 
   function binding(task: Task) {
@@ -89,9 +101,13 @@ export function composeDreaming(options: {
     if (!options.hasTask(id)) {
       try { control.createTask(id, executionSpec(scope, configured.settings)); }
       catch (error) { if (!(error instanceof DomainError && error.code === 'CONFLICT')) throw error; }
+    } else if (configured.settings.useModel) {
+      const active = control.task(id);
+      if (binding(active).profileRef !== select(scope)?.ref) control.changeTask(id, active.revision, executionSpec(scope, configured.settings));
     }
     return control.startRun({ taskId: id, triggerId: slot ? 'schedule' : 'web', principal: localPrincipal,
-      cause: slot ? 'schedule' : 'manual', idempotencyKey: sha([id, key]), logicalSlot: slot, hop: 0 });
+      cause: slot ? 'schedule' : 'manual', idempotencyKey: sha([id, key]), logicalSlot: slot, hop: 0 },
+    run => { options.context?.pin(scope === 'global' ? id : scope, run.id); });
   }
 
   function tasks() { return options.listTasks().filter(task => isWorker(task.id)); }
@@ -134,9 +150,11 @@ export function composeDreaming(options: {
       }
       return;
     }
-    if (!model || !profile || !available(scope) || !live.settings.useModel || frozen.profileRef !== profileRef) {
+    const chosen = frozen.profileRef && select(scope, frozen.profileRef);
+    if (!chosen || !live.settings.useModel) {
       throw new DomainError('DENIED', '该作用域的整理模型授权已变化');
     }
+    const { profile, model } = chosen;
     if (!records.length) {
       const value: DreamRunResult = { source: 'local', count: 0 };
       finish(value, () => { store.saveResult(run.id, value); return {}; });
@@ -144,8 +162,9 @@ export function composeDreaming(options: {
     }
 
     const aliases = new Map(records.map((item, index) => [`m${index + 1}`, item]));
-    const moduleScope = { kind: 'task' as const, taskId: run.taskId };
-    const assembled = assembleContext({ taskId: run.taskId, readGlobal: false, mandatory: ['policy'],
+    const logicalTask = scope === 'global' ? run.taskId : scope;
+    const moduleScope = { kind: 'task' as const, taskId: logicalTask };
+    const assembly: ContextAssemblyInput = { taskId: logicalTask, readGlobal: false, mandatory: ['policy'],
       tokenBudget: profile.connection.guaranteedMaxUnits - profile.connection.maxOutputTokens - 128,
       countTokens: text => Buffer.byteLength(text, 'utf8'), modules: [
         { id: 'policy', revision: run.revision, source: 'dream-review@1', scope: moduleScope,
@@ -155,12 +174,16 @@ export function composeDreaming(options: {
         ...[...aliases].map(([id, entry]) => ({ id, revision: entry.revision, source: `memory:${entry.id}`, scope: moduleScope,
           body: JSON.stringify({ id, kind: entry.kind, body: entry.body }) })),
       ],
-    });
+    };
+    const configured = options.context?.assembleForRun({ ...assembly, runId: run.id,
+      includeConfigured: profile.authorizedConfiguredContextScopes?.includes(scope) });
+    const assembled = configured ?? assembleContext(assembly);
     const selected = new Set(assembled.snapshot.selected.map(item => item.id));
     for (const alias of aliases.keys()) if (!selected.has(alias)) aliases.delete(alias);
     if (!aliases.size) throw new DomainError('BUDGET_EXCEEDED', '整理预算不足以容纳授权记忆');
     lease = control.report(lease, { kind: 'event', type: 'context.assembled', data: { ref: assembled.digest, scope,
-      records: assembled.snapshot.selected, omitted: assembled.snapshot.omitted, bytes: assembled.snapshot.tokens } }).lease;
+      records: assembled.snapshot.selected, omitted: assembled.snapshot.omitted, bytes: assembled.snapshot.tokens } },
+    configured ? () => { options.context!.saveAssembly(configured.record); return {}; } : undefined).lease;
     const effectId = `dream-${run.id}`;
     let issued = false;
     let result;
@@ -170,7 +193,9 @@ export function composeDreaming(options: {
         grants: [{ taskId: run.taskId, profileId: model.profile.id, materialKinds: ['memory'] }], beforeSend() {
           const status = control.heartbeat(lease);
           lease = status.lease;
-          if (status.cancelRequested || !settings(scope).settings.useModel || !available(scope)) throw new DomainError('DENIED', '整理授权已撤销');
+          if (status.cancelRequested || !settings(scope).settings.useModel || !select(scope, chosen.ref)) {
+            throw new DomainError('DENIED', '整理授权已撤销');
+          }
           lease = control.report(lease, { kind: 'model_requested', profile: model.profile.id, effectId }).lease;
           issued = true;
         },
@@ -194,7 +219,8 @@ export function composeDreaming(options: {
       evidenceRef: result.requestId ? sha(result.requestId) : undefined }, () => {
       book.record(retain);
       store.saveResult(run.id, value);
-      return { scope, contextRef: assembled.digest, proposals: value.count, usageTokens: result.units, validResponse: structured.success };
+      return { scope, contextRef: assembled.digest, proposals: value.count, usageTokens: result.units, validResponse: structured.success,
+        ...(result.reportedModel && { reportedModel: result.reportedModel }) };
     }).lease;
     if (state.cancelRequested) control.report(lease, { kind: 'cancelled' });
     else finish(value);

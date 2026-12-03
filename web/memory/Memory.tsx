@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { MemoryChange, MemoryClaim, MemoryRevision } from '../../src/contracts/memory.js';
+import type { MemoryChange, MemoryClaim, MemoryRetriever, MemoryRevision } from '../../src/contracts/memory.js';
 import type { TaskSummary } from '../../src/contracts/tasks.js';
 
 type Request = <T>(path: string, options?: RequestInit) => Promise<T>;
@@ -18,7 +18,8 @@ export function Memory({ request }: { request: Request }) {
     return () => controller.abort();
   }, [request]);
   return <>
-    <h2>记忆</h2>
+    <header className="overview-header workbench-header"><h2>记忆</h2>
+      <a className="quiet workbench-settings-link" href="/?view=dream">记忆整理</a></header>
     <label className="memory-scope">作用域 <select value={scope} onChange={event => setScope(event.target.value)}>
       <option value="global">全局</option>
       {tasks.map(task => <option value={task.id} key={task.id}>{task.title}</option>)}
@@ -31,6 +32,8 @@ function MemoryScope({ scope, request }: { scope: string; request: Request }) {
   const path = `/api/v1/memory/${encodeURIComponent(scope)}`;
   const [items, setItems] = useState<MemoryRevision[]>();
   const [query, setQuery] = useState('');
+  const [retriever, setRetriever] = useState<MemoryRetriever>();
+  const [refresh, setRefresh] = useState(0);
   const [selected, setSelected] = useState<MemoryRevision>();
   const [previous, setPrevious] = useState<MemoryRevision>();
   const [editing, setEditing] = useState(false);
@@ -38,12 +41,15 @@ function MemoryScope({ scope, request }: { scope: string; request: Request }) {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    const signal = new AbortController();
-    request<{ items: MemoryRevision[] }>(path, { signal: signal.signal })
-      .then(result => { if (!signal.signal.aborted) setItems(result.items); })
-      .catch(cause => { if (!signal.signal.aborted) setError(cause.message); });
-    return () => signal.abort();
-  }, [path, request]);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      request<{ items: MemoryRevision[]; retriever: MemoryRetriever }>(`${path}?q=${encodeURIComponent(query)}`, { signal: controller.signal })
+        .then(result => {
+          if (!controller.signal.aborted) { setItems(result.items); setRetriever(result.retriever); }
+        }).catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
+    }, query ? 180 : 0);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [path, request, query, refresh]);
 
   async function change(input: MemoryChange) {
     setPending(true);
@@ -51,7 +57,7 @@ function MemoryScope({ scope, request }: { scope: string; request: Request }) {
     try {
       const revised = await request<MemoryRevision>(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(input) });
-      setItems(current => [revised, ...(current ?? []).filter(item => item.id !== revised.id)]);
+      setRefresh(value => value + 1);
       setSelected(revised);
       setPrevious(undefined);
       setEditing(false);
@@ -80,16 +86,16 @@ function MemoryScope({ scope, request }: { scope: string; request: Request }) {
     setEditing(!item);
   }
 
-  const matching = items?.filter(item => item.body.toLowerCase().includes(query.trim().toLowerCase()));
   return <div className="memory-panel">
     <div className="link-form">
-      <input aria-label="搜索记忆" placeholder="搜索记忆正文" value={query} onChange={event => setQuery(event.target.value)} />
+      <input aria-label="搜索记忆" placeholder="搜索记忆正文" value={query} maxLength={200} onChange={event => setQuery(event.target.value)} />
       <button type="button" className="quiet" disabled={pending} onClick={() => changeSelected()}>添加记忆</button>
     </div>
+    {retriever && <p className="studio-state">{retriever === 'trigram' ? '索引检索模式' : '顺序检索模式'}</p>}
     {error && <p role="alert" className="notice error">{error}</p>}
     {!items && !error && <p className="empty">正在读取记忆…</p>}
-    {matching?.length === 0 && <p className="empty">没有匹配的记忆。</p>}
-    {matching?.map(item => <button type="button" className="run-row" key={item.id} disabled={pending}
+    {items?.length === 0 && <p className="empty">没有匹配的记忆。</p>}
+    {items?.map(item => <button type="button" className="run-row" key={item.id} disabled={pending}
       aria-expanded={selected?.id === item.id} onClick={() => changeSelected(item)}>
       <span>{item.body.slice(0, 75)}</span><span>{states[item.status]} · 修订 {item.revision}</span>
     </button>)}

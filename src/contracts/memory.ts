@@ -26,10 +26,14 @@ export type MemoryRevision = MemoryClaim & {
   restoredFrom?: number;
 };
 
+export const memoryRetrieverSchema = z.enum(['scan', 'trigram']);
+export type MemoryRetriever = z.infer<typeof memoryRetrieverSchema>;
+
 export interface MemoryStore {
   transaction<T>(work: () => T): T;
   get(access: MemoryAccess, id: string, revision?: number): MemoryRevision | undefined;
   heads(access: MemoryAccess): MemoryRevision[];
+  matchingHeads?(access: MemoryAccess, needle: string): MemoryRevision[] | undefined;
   append(value: MemoryRevision): void;
 }
 export interface MemoryReviewPort {

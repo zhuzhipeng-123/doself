@@ -5,7 +5,7 @@ import type { RunEvent } from '../../contracts/index.js';
 import { defaultReadingEdition, localPrincipal, readingEditionKey, readingEditionPolicySchema } from '../../contracts/reading.js';
 import type {
   Article, ArticleRef, Edition, EditionItem, FeedItem, FeedRequest, FeedSnapshot, FeedSource, ReadingAction,
-  ReadingEditionPolicy, ReadingOrderEvidence, ReadingSection, SourceStatus,
+  ReadingEditionPolicy, ReadingOrderEvidence, ReadingSection, SourceStatus, WechatAccount,
 } from '../../contracts/reading.js';
 import type { Run } from '../../contracts/control.js';
 
@@ -40,6 +40,10 @@ const schema = `
     FOREIGN KEY(principal, article_id) REFERENCES reading_state(principal, article_id));
   CREATE TABLE IF NOT EXISTS reading_feed_state (
     source_id TEXT PRIMARY KEY, url TEXT NOT NULL, body TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS reading_wechat_accounts (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, article_url TEXT NOT NULL UNIQUE, article_title TEXT, verified INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS reading_wechat_imports (
+    article_id TEXT PRIMARY KEY REFERENCES reading_articles(id), account_id TEXT NOT NULL REFERENCES reading_wechat_accounts(id));
 `;
 
 type Cache = {
@@ -158,7 +162,8 @@ export class ReadingStore {
     const rows = this.db.prepare(`
       SELECT i.* FROM reading_items i JOIN reading_artifacts e ON e.id=i.artifact_id
       JOIN reading_articles a ON a.id=i.article_id
-      WHERE e.run_id IS NULL AND a.url LIKE 'https://mp.weixin.qq.com/%'
+      WHERE a.url LIKE 'https://mp.weixin.qq.com/%' AND (e.run_id IS NULL OR
+        EXISTS (SELECT 1 FROM reading_wechat_imports w WHERE w.article_id=a.id))
       ORDER BY e.rowid DESC
     `).all();
     const seen = new Set<string>();
@@ -168,6 +173,23 @@ export class ReadingStore {
       seen.add(id);
       return [this.decorate(row as ItemStorage)];
     });
+  }
+
+  wechatAccounts(): WechatAccount[] {
+    return this.db.prepare('SELECT id, name, article_url, article_title, verified FROM reading_wechat_accounts').all().map(row => ({
+      id: String(row.id), name: String(row.name), articleUrl: String(row.article_url),
+      ...(row.article_title && { articleTitle: String(row.article_title) }),
+      verified: row.verified === 1, imported: true,
+    }));
+  }
+
+  saveWechatAccount(account: WechatAccount) {
+    this.db.prepare('INSERT OR IGNORE INTO reading_wechat_accounts VALUES(?,?,?,?,?)')
+      .run(account.id, account.name, account.articleUrl, account.articleTitle ?? null, Number(account.verified));
+  }
+
+  associateWechatArticle(articleId: string, accountId: string) {
+    this.db.prepare('INSERT OR IGNORE INTO reading_wechat_imports VALUES(?,?)').run(articleId, accountId);
   }
 
   update(input: ReadingAction, now: string) {
@@ -191,25 +213,26 @@ export class ReadingStore {
       .run(randomUUID(), localPrincipal, input.artifactId, input.itemKey, input.action, Number(input.value), now);
   }
 
-  add(url: string, now: string, title?: string, section?: ReadingSection) {
+  add(url: string, now: string, title?: string, section?: ReadingSection, sourceName?: string) {
     const canonical = this.normalize(url);
     if (!canonical) throw new DomainError('INVALID_INPUT', '请输入有效的 HTTP(S) 链接');
     const isWechat = /^https:\/\/mp\.weixin\.qq\.com\/s(?:\/[^/]+|\?)/.test(canonical);
     if (section === 'wechat' && !isWechat) throw new DomainError('INVALID_INPUT', '请粘贴微信公众号文章的原文链接');
     const articleId = this.articleId(canonical);
-    if (this.state(articleId)?.saved === 1) return;
+    if (this.state(articleId)?.saved === 1) return articleId;
     const known = this.db.prepare('SELECT artifact_id,item_key FROM reading_items WHERE article_id=? ORDER BY rowid DESC LIMIT 1')
       .get(articleId);
     if (known) {
       this.update({ artifactId: String(known.artifact_id), itemKey: String(known.item_key), action: 'save', value: true }, now);
-      return;
+      return articleId;
     }
     const item: EditionItem = { articleId, key: articleId, title: title || canonical, url: canonical,
       excerpt: '', publishedAt: null, github: new URL(canonical).hostname === 'github.com' ? [canonical] : [],
-      sources: [{ id: 'manual', name: isWechat ? '公众号 · 手动收录' : '手动添加',
+      sources: [{ id: 'manual', name: sourceName ?? (isWechat ? '公众号 · 手动收录' : '手动添加'),
         originalUrl: canonical, itemKey: articleId, fetchedAt: now, section: isWechat ? 'wechat' : undefined }] };
     const artifact = this.saveArtifact(null, 0, now, [item]);
     this.update({ artifactId: artifact.id, itemKey: articleId, action: 'save', value: true }, now);
+    return articleId;
   }
 
   remind(now: number) {

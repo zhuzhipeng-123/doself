@@ -27,7 +27,7 @@ export class Control {
     this.leaseMs = options.leaseMs ?? 30_000;
   }
 
-  createTask(id: string, input: unknown): Task {
+  createTask(id: string, input: unknown, record?: (task: Readonly<Task>) => void): Task {
     parse(idSchema, id);
     const spec = this.checkedSpec(input);
     return this.store.transaction(() => {
@@ -35,16 +35,19 @@ export class Control {
       const task = { id, revision: 1, enabled: true };
       this.store.saveTask(task);
       this.store.saveRevision(id, task.revision, spec);
+      record?.(task);
       return task;
     });
   }
 
-  changeTask(id: string, expectedRevision: number, input: unknown, record?: (task: Readonly<Task>) => void) {
+  changeTask(id: string, expectedRevision: number, input: unknown, record?: (task: Readonly<Task>) => void,
+             options?: { enabled: boolean }) {
     const spec = this.checkedSpec(input);
     return this.store.transaction(() => {
       const task = this.task(id);
       if (expectedRevision !== task.revision) throw new DomainError('CONFLICT', 'Task revision changed');
       task.revision++;
+      if (options) task.enabled = options.enabled;
       this.store.saveRevision(id, task.revision, spec);
       this.store.saveTask(task);
       record?.(task);

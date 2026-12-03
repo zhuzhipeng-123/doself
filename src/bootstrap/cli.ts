@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -13,11 +14,20 @@ DoSelf CLI
   reading list [--section latest|saved|later|runs]
   reading run [--wait]
   reading add <original-url> [--title <title>] [--wechat]
+  reading wechat-search [keyword]
+  reading wechat-import <article-url> [--account <name>] [--title <title>]
   reading save|later|read <artifactId> <itemKey> [--undo]
   tasks list
+  tasks create-agent <json-file>
+  tasks update-agent <taskId> <json-file>
+  tasks models <taskId>
+  tasks set-models <taskId> <json-file>
   tasks run <taskId> [--wait]
   run get <runId>
-  capabilities list [--kind cli|skill] [--query <keyword>]
+  run feedback <runId> <positive|negative|correction> [--note <text>]
+  evolution list
+  evolution enable|disable <taskId> <revision>
+  capabilities list [--kind cli|skill|step] [--query <keyword>]
   capabilities get <capabilityId>
   capabilities check <capabilityId> [--wait]
   backup create <archive-directory> [--include-channel-spools]
@@ -27,15 +37,16 @@ DoSelf CLI
 Run "npm run start" first. DOSELF_PORT overrides port 4786.
 `.trim();
 
-const terminal = new Set(['succeeded', 'failed', 'cancelled']);
+const waitComplete = new Set<Run['state']>(['succeeded', 'failed', 'cancelled', 'paused', 'waiting_user']);
 
 export async function runCli(args: string[], endpoint = `http://127.0.0.1:${process.env.DOSELF_PORT ?? 4786}`): Promise<unknown> {
   const { positionals, values } = parseArgs({
     args, allowPositionals: true,
     options: {
       help: { type: 'boolean', short: 'h' }, wait: { type: 'boolean' },
-      section: { type: 'string' }, title: { type: 'string' }, wechat: { type: 'boolean' },
+      section: { type: 'string' }, title: { type: 'string' }, wechat: { type: 'boolean' }, account: { type: 'string' },
       undo: { type: 'boolean' }, kind: { type: 'string' }, query: { type: 'string' },
+      note: { type: 'string' },
       'include-channel-spools': { type: 'boolean' },
     },
   });
@@ -94,7 +105,7 @@ export async function runCli(args: string[], endpoint = `http://127.0.0.1:${proc
       ? Math.max(Date.now() + 5_000, Date.parse(result.run.deadline) + 4_000) : Date.now() + 35_000;
     while (Date.now() < deadline) {
       const details = await request<ReturnType<ReadingHttpPort['evidence']>>(`/api/v1/runs/${result.run.id}`);
-      if (terminal.has(details.run.state)) return details;
+      if (waitComplete.has(details.run.state)) return details;
       await delay(500);
     }
     throw new Error(`Run ${result.run.id} is still active. Use run get to inspect it.`);
@@ -112,6 +123,12 @@ export async function runCli(args: string[], endpoint = `http://127.0.0.1:${proc
       }
     }
     if (action === 'run' && !first) return waitFor(await request('/api/v1/tasks/reading/runs', 'POST'));
+    if (action === 'wechat-search' && !second) {
+      return request('/api/v1/reading/wechat/accounts?' + new URLSearchParams({ q: first ?? '' }));
+    }
+    if (action === 'wechat-import' && first && !second) {
+      return request('/api/v1/reading/wechat/accounts', 'POST', { url: first, name: values.account, title: values.title });
+    }
     if (action === 'add' && first && !second) {
       return request('/api/v1/reading/links', 'POST', {
         url: first, title: values.title, section: values.wechat ? 'wechat' : undefined,
@@ -125,11 +142,32 @@ export async function runCli(args: string[], endpoint = `http://127.0.0.1:${proc
   }
   if (group === 'tasks') {
     if (action === 'list' && !first) return request('/api/v1/tasks');
+    if (action === 'create-agent' && first && !second) {
+      return request('/api/v1/tasks/agent', 'POST', JSON.parse(await readFile(first, 'utf8')));
+    }
+    if (action === 'update-agent' && first && second) {
+      return request(`/api/v1/tasks/${encodeURIComponent(first)}/agent`, 'POST', JSON.parse(await readFile(second, 'utf8')));
+    }
+    if (action === 'models' && first && !second) return request(`/api/v1/tasks/${encodeURIComponent(first)}/models`);
+    if (action === 'set-models' && first && second) {
+      return request(`/api/v1/tasks/${encodeURIComponent(first)}/models`, 'POST', JSON.parse(await readFile(second, 'utf8')));
+    }
     if (action === 'run' && first && !second) {
       return waitFor(await request(`/api/v1/tasks/${encodeURIComponent(first)}/runs`, 'POST'), true);
     }
   }
   if (group === 'run' && action === 'get' && first && !second) return request(`/api/v1/runs/${encodeURIComponent(first)}`);
+  if (group === 'run' && action === 'feedback' && first && second) {
+    return request(`/api/v1/runs/${encodeURIComponent(first)}/feedback`, 'POST',
+      { requestId: randomUUID(), kind: second, note: values.note });
+  }
+  if (group === 'evolution') {
+    if (action === 'list' && !first) return request('/api/v1/evolution/plans');
+    if ((action === 'enable' || action === 'disable') && first && second && /^\d+$/.test(second)) {
+      return request(`/api/v1/evolution/plans/${encodeURIComponent(first)}`, 'POST',
+        { revision: Number(second), enabled: action === 'enable' });
+    }
+  }
   if (group === 'capabilities') {
     if (action === 'list' && !first) {
       const search = new URLSearchParams();

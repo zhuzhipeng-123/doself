@@ -51,7 +51,8 @@ function checkedDb(path: string, snapshot: 'main' | 'spool') {
       schemaVersion: Number(db.prepare('PRAGMA user_version').get()?.user_version),
       pendingDeliveries: snapshot === 'main' ? count("SELECT count(*) AS count FROM outbox WHERE state IN ('pending','sending')") : 0,
       uncertainEffects: snapshot === 'main' ? count("SELECT count(*) AS count FROM runs WHERE json_extract(body,'$.pendingEffect') IS NOT NULL") : 0,
-      nativeSessions: has('doself_native_studio_sessions') ? count('SELECT count(*) AS count FROM doself_native_studio_sessions') : 0 };
+      nativeSessions: (has('doself_native_studio_sessions') ? count('SELECT count(*) AS count FROM doself_native_studio_sessions') : 0) +
+        (has('doself_native_studio_automation_sessions') ? count('SELECT count(*) AS count FROM doself_native_studio_automation_sessions') : 0) };
   } finally { db.close(); }
 }
 

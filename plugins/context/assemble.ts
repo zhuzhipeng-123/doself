@@ -1,21 +1,13 @@
 import { createHash } from 'node:crypto';
 import { DomainError } from '../../src/contracts/index.js';
-import type { MemoryScope } from '../../src/contracts/memory.js';
+import type { ContextAssemblyInput, ContextModule, ContextModuleRef, ContextOmission, ContextSnapshot } from '../../src/contracts/context.js';
 
-type ContextModule = { id: string; revision: number; source: string; scope: MemoryScope; body: string };
-type ModuleRef = Pick<ContextModule, 'id' | 'revision'>;
-type Omission = ModuleRef & { reason: 'scope' | 'duplicate' | 'budget'; equivalent?: ModuleRef };
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const reference = ({ id, revision }: ContextModule) => ({ id, revision });
 
-export function assembleContext(input: {
-  taskId: string;
-  readGlobal: boolean;
-  modules: readonly ContextModule[];
-  mandatory: readonly string[];
-  tokenBudget: number;
-  countTokens: (body: string) => number;
-}) {
+export const contextSnapshotDigest = (snapshot: ContextSnapshot) => digest(JSON.stringify(snapshot));
+
+export function assembleContext(input: ContextAssemblyInput) {
   const { modules, mandatory, tokenBudget } = input;
   if (!Number.isSafeInteger(tokenBudget) || tokenBudget < 0) throw new DomainError('INVALID_INPUT', '无效的 Context 预算');
   const byId = new Map(modules.map(module => [module.id, module]));
@@ -23,9 +15,9 @@ export function assembleContext(input: {
   if (byId.size !== modules.length) throw new DomainError('INVALID_INPUT', 'Context 模块 ID 重复');
   if (mandatory.some(id => !byId.has(id))) throw new DomainError('MISSING_DEP', '缺少必选 Context 模块');
 
-  const selected: Array<ModuleRef & { source: string; hash: string }> = [];
-  const omitted: Omission[] = [];
-  const seen = new Map<string, ModuleRef>();
+  const selected: ContextSnapshot['selected'] = [];
+  const omitted: ContextOmission[] = [];
+  const seen = new Map<string, ContextModuleRef>();
   let body = '';
   let tokens = 0;
   const inPriorityOrder = [...modules.filter(module => required.has(module.id)), ...modules.filter(module => !required.has(module.id))];
@@ -56,7 +48,7 @@ export function assembleContext(input: {
     body = candidate;
     tokens = size;
   }
-  const snapshot = { version: 1, taskId: input.taskId, tokenBudget, tokens, selected, omitted,
-    contentHash: digest(body), transport: 'unknown' } as const;
-  return { body, snapshot, digest: digest(JSON.stringify(snapshot)) };
+  const snapshot: ContextSnapshot = { version: 1, taskId: input.taskId, tokenBudget, tokens, selected, omitted,
+    contentHash: digest(body), transport: 'unknown' };
+  return { body, snapshot, digest: contextSnapshotDigest(snapshot) };
 }

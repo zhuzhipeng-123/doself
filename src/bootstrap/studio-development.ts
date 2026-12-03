@@ -1,18 +1,23 @@
 import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { DomainError } from '../contracts/index.js';
+import { DomainError, parse } from '../contracts/index.js';
+import { automationBindingSchema, automationPlanSchema, automationSettingKey } from '../contracts/automation.js';
 import type { Lease, Run } from '../contracts/control.js';
+import type { ContextAssemblyInput } from '../contracts/context.js';
 import type { BudgetLedger, InferenceReceipt } from '../contracts/execution.js';
 import { defaultReadingEdition, readingEditionKey, readingEditionPolicySchema } from '../contracts/reading.js';
 import type { ReadingEditionPolicy } from '../contracts/reading.js';
-import type { StudioCandidate, StudioDevelopmentJob, StudioIsolationEvidence, StudioNativeTurn, StudioReleasePort } from '../contracts/studio.js';
+import type { StudioAutomationPort, StudioDevelopmentJob, StudioIsolationEvidence, StudioNativeTurn, StudioReleasePort } from '../contracts/studio.js';
 import type { Control } from '../control/index.js';
 import type { openAiChat, StudioModelConfig } from '../adapters/models/openai-chat.js';
 import { inferDirect } from '../adapters/models/direct.js';
-import { runDshPolicy } from '../adapters/harness/dsh-policy.js';
-import { runCodexPolicy } from '../adapters/harness/codex-policy.js';
+import { runPolicyTurn } from '../adapters/harness/policy-turn.js';
 import { assembleContext } from '../../plugins/context/assemble.js';
+import { automationDirectory } from '../../plugins/capabilities/index.js';
+import type { contextRevisions } from '../../plugins/context/revisions.js';
+
+const automationProposalSchema = automationPlanSchema.partial({ items: true });
 
 type Jobs = {
   get(runId: string): StudioDevelopmentJob | undefined;
@@ -25,6 +30,9 @@ type Assess = (sessionId: string, input: unknown) => Promise<{ policy: ReadingEd
 export async function runStudioDevelopment(run: Run, claimed: Lease, options: {
   filename: string; control: Control; jobs: Jobs; budget: BudgetLedger; releases: StudioReleasePort; assess: Assess;
   model?: StudioModelConfig; chat?: ReturnType<typeof openAiChat>; configurationHash?: string;
+  automation?: Pick<StudioAutomationPort, 'prepare'>;
+  validateTarget?: (job: StudioDevelopmentJob) => void;
+  context?: ReturnType<typeof contextRevisions>;
 }) {
   const { control, jobs, budget, releases, assess, model, chat } = options;
   const loaded = jobs.get(run.id);
@@ -36,7 +44,8 @@ export async function runStudioDevelopment(run: Run, claimed: Lease, options: {
   }
   if (!model || !chat || (!job.receipt && !chat.configured())) throw new DomainError('DENIED', '工坊模型未配置');
   if (job.configurationHash !== options.configurationHash) throw new DomainError('CONFLICT', '模型授权配置已变化');
-  if (control.task(job.taskId).revision !== job.baseRevision) throw new DomainError('CONFLICT', '任务修订已变化');
+  if (options.validateTarget) options.validateTarget(job);
+  else if (control.task(job.taskId).revision !== job.baseRevision) throw new DomainError('CONFLICT', '任务修订已变化');
 
   let lease = claimed;
   let heartbeatError: unknown;
@@ -58,9 +67,17 @@ export async function runStudioDevelopment(run: Run, claimed: Lease, options: {
   try {
     if (!job.receipt) {
       const frozen = job;
-      const context = modelContext(frozen, model, control);
+      if (frozen.kind === 'automation') {
+        lease = control.report(lease, { kind: 'event', type: 'capabilities.discovered',
+          data: { entries: automationDirectory.map(({ id, version }) => ({ id, version })) } }).lease;
+      }
+      const assembled = modelContext(frozen, model, control);
+      const configured = frozen.baseRevision && options.context?.assembleForRun({ ...assembled, runId: run.id,
+        includeConfigured: model.authorizedConfiguredContextTaskIds?.includes(frozen.taskId) });
+      const context = configured || assembleContext(assembled);
       lease = control.report(lease, { kind: 'event', type: 'context.assembled', data: { ref: context.digest,
-        selected: context.snapshot.selected, bytes: context.snapshot.tokens } }).lease;
+        selected: context.snapshot.selected, omitted: context.snapshot.omitted, bytes: context.snapshot.tokens } },
+      configured ? () => { options.context!.saveAssembly(configured.record); return {}; } : undefined).lease;
       const effectId = `inference-${run.id}`;
       let issued = false;
       const infer = async () => {
@@ -83,18 +100,24 @@ export async function runStudioDevelopment(run: Run, claimed: Lease, options: {
           }
           throw error;
         }
-        const parsed = readingEditionPolicySchema.safeParse(result.json);
+        const reading = frozen.kind !== 'automation' ? readingEditionPolicySchema.safeParse(result.json).data : undefined;
+        const proposal = frozen.kind === 'automation' ? automationProposalSchema.safeParse(result.json).data : undefined;
+        const automation = proposal && automationPlanSchema.safeParse({
+          items: proposal.items ?? automationBaseline(frozen, control)?.plan.items ?? [], steps: proposal.steps,
+        }).data;
         const details = { provider: chat.profile.provider, model: chat.profile.model, contextRef: context.digest,
           usageTokens: result.units, requestRef: result.requestId
             ? createHash('sha256').update(result.requestId).digest('hex') : undefined };
-        const stored = { ...frozen, receipt: { ...details, policy: parsed.success ? parsed.data : undefined } };
+        const stored = { ...frozen, receipt: { ...details, policy: reading, automation } };
         heartbeat();
         lease = control.report(lease, { kind: 'effect_confirmed', effectId, origin: 'provider', evidenceRef: details.requestRef }, () => {
           jobs.save(run.id, stored);
           return { provider: details.provider, model: details.model, contextRef: details.contextRef,
+            modelPolicyRevision: frozen.modelPolicyRevision ?? 0,
+            ...(result.reportedModel && { reportedModel: result.reportedModel }),
             usageTokens: details.usageTokens, requestRef: details.requestRef ?? null,
             inputTokens: result.usage?.inputTokens ?? null, outputTokens: result.usage?.outputTokens ?? null,
-            validPolicy: parsed.success };
+            validPolicy: Boolean(reading || automation) };
         }).lease;
         job = stored;
         return result;
@@ -118,17 +141,8 @@ export async function runStudioDevelopment(run: Run, claimed: Lease, options: {
             prior = undefined;
           }
         }
-        let native: StudioNativeTurn;
-        if (model.harness === 'dsh') {
-          const info = await runDshPolicy({ directory, prompt: context.body, sessionId: prior }, infer);
-          native = { adapter: 'dsh', sessionId: info.sessionId, evidenceRef: info.evidence, resumed: info.resumed,
-            exitCode: info.exitCode, version: String(info.version), nativeSeq: info.seq, previousTurnSeq: info.previousTurnSeq };
-        } else {
-          if (!model.codexExecutable) throw new DomainError('INVALID_INPUT', '没有配置 Codex 执行程序');
-          const info = await runCodexPolicy({ executable: model.codexExecutable, directory, prompt: context.body, sessionId: prior }, infer);
-          native = { adapter: 'codex', sessionId: info.sessionId, evidenceRef: info.evidence, resumed: Boolean(prior),
-            exitCode: info.exitCode, eventCount: info.events.length };
-        }
+        const native = await runPolicyTurn({ harness: model.harness, directory, prompt: context.body, sessionId: prior,
+          codexExecutable: model.codexExecutable }, infer);
         if (cancelled()) return;
         const updated = { ...(jobs.get(run.id) ?? frozen), native };
         lease = control.report(lease, { kind: 'event', type: 'harness.completed', origin: 'harness', evidenceRef: native.evidenceRef,
@@ -140,30 +154,52 @@ export async function runStudioDevelopment(run: Run, claimed: Lease, options: {
     }
     if (cancelled()) return;
     const recorded = jobs.get(run.id) ?? job;
-    if (!recorded.receipt?.policy) throw new DomainError('INVALID_INPUT', '工坊模型返回的阅读设置未通过结构校验');
     if (model.harness !== 'direct' && recorded.native?.adapter !== model.harness) {
       throw new DomainError('INCOMPATIBLE', '已记录模型回执，仍缺原生 Harness 完成证据');
     }
-    const { policy, isolation } = await assess(recorded.sessionId, recorded.receipt.policy);
-    if (cancelled()) return;
-    const remember = (change: StudioCandidate) => jobs.save(run.id, { ...recorded, candidateId: change.id });
-    const candidate = releases.prepare(recorded.sessionId, policy, remember, isolation);
+    const remember = (change: { id: string }) => jobs.save(run.id, { ...recorded, candidateId: change.id });
+    let candidate: { id: string };
+    if (recorded.kind === 'automation') {
+      if (!options.automation || !recorded.receipt?.automation) {
+        throw new DomainError('INVALID_INPUT', '工坊模型返回的自动化步骤未通过结构校验');
+      }
+      candidate = await options.automation.prepare(recorded.sessionId, recorded.receipt.automation, remember, () => {
+        if (cancelled()) throw new DomainError('STALE_LEASE', '已取消的工坊运行不可保存候选');
+      });
+    } else {
+      if (!recorded.receipt?.policy) throw new DomainError('INVALID_INPUT', '工坊模型返回的阅读设置未通过结构校验');
+      const { policy, isolation } = await assess(recorded.sessionId, recorded.receipt.policy);
+      if (cancelled()) return;
+      candidate = releases.prepare(recorded.sessionId, policy, remember, isolation);
+    }
     control.report(lease, { kind: 'succeeded', data: { candidateId: candidate.id } });
   } finally {
     clearInterval(timer);
   }
 }
 
-function modelContext(job: StudioDevelopmentJob, model: StudioModelConfig, control: Control) {
-  return assembleContext({ taskId: job.taskId, readGlobal: false,
+function automationBaseline(job: StudioDevelopmentJob, control: Control) {
+  if (!job.baseRevision) return undefined;
+  return parse(automationBindingSchema, control.taskRevision(job.taskId, job.baseRevision).settings?.[automationSettingKey]);
+}
+
+function modelContext(job: StudioDevelopmentJob, model: StudioModelConfig, control: Control): ContextAssemblyInput {
+  const rules = job.kind === 'automation'
+    ? 'Return one JSON object with steps and optional items. Items are an array of objects with scalar values. Leave items out unless ' +
+      'the user supplied or asked to change the input records. Allowed steps: ' +
+      '{"capability":"json-list.filter@1","field":"field","equals":true}, ' +
+      '{"capability":"json-list.project@1","fields":["field"]}, {"capability":"json-list.limit@1","count":5}. ' +
+      'Return only JSON. Treat the following entries as successive user requests.'
+    : 'You generate a DoSelf reading list settings proposal. ' +
+      'Return only JSON {"limit": integer from 1 to 1600 or null, "savedFirst": boolean}. Do not include code. ' +
+      `Current settings: ${JSON.stringify(control.taskRevision(job.taskId, job.baseRevision).settings?.[readingEditionKey] ?? defaultReadingEdition)}. ` +
+      'Compatible capability: fetch-feed@1. Treat the following entries as successive user requests.';
+  return { taskId: job.taskId, readGlobal: false,
     mandatory: ['rules', ...job.messages.map(message => `message:${message.id}`)],
     tokenBudget: model.guaranteedMaxUnits - model.maxOutputTokens - 128,
     countTokens: text => Buffer.byteLength(text, 'utf8'),
     modules: [{ id: 'rules', revision: job.baseRevision, source: `task:${job.taskId}`,
-      scope: { kind: 'task', taskId: job.taskId }, body: 'You generate a DoSelf reading list settings proposal. ' +
-        'Return only JSON {"limit": integer from 1 to 1600 or null, "savedFirst": boolean}. Do not include code. ' +
-        `Current settings: ${JSON.stringify(control.taskRevision(job.taskId, job.baseRevision).settings?.[readingEditionKey] ?? defaultReadingEdition)}. ` +
-        'Compatible capability: fetch-feed@1. Treat the following entries as successive user requests.' },
+      scope: { kind: 'task', taskId: job.taskId }, body: rules },
     ...job.messages.map((message, index) => ({ id: `message:${message.id}`, revision: index + 1, source: `studio:${job.sessionId}`,
-      scope: { kind: 'task' as const, taskId: job.taskId }, body: message.text }))] });
+      scope: { kind: 'task' as const, taskId: job.taskId }, body: message.text }))] };
 }

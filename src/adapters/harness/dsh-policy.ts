@@ -1,19 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { copyFile, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DomainError } from '../../contracts/index.js';
 import type { InferenceReceipt } from '../../contracts/execution.js';
 import { runBoundedProcess } from '../process/bounded.js';
+import { inspectDshInstallation, requiredDshVersion as version } from './dsh-install.js';
 
 export async function runDshPolicy(options: { directory: string; prompt: string; sessionId?: string }, infer: () => Promise<InferenceReceipt>) {
-  if (!process.env.APPDATA && !process.env.DOSELF_DSH_DIR) throw new DomainError('MISSING_DEP', 'DSH 安装不可用');
-  const install = resolve(process.env.DOSELF_DSH_DIR ?? join(process.env.APPDATA!, 'npm/node_modules/@deepseek-ai/dsh'));
-  let version;
-  try { version = JSON.parse(await readFile(join(install, 'package.json'), 'utf8')).version; }
-  catch { throw new DomainError('MISSING_DEP', 'DSH 安装不可用'); }
-  if (version !== '0.1.0-rc.6') throw new DomainError('INCOMPATIBLE', '需要 DSH 0.1.0-rc.6');
+  const installed = await inspectDshInstallation();
+  if (installed.availability === 'missing') throw new DomainError('MISSING_DEP', 'DSH 安装不可用');
+  if (installed.availability === 'incompatible') throw new DomainError('INCOMPATIBLE', `需要 DSH ${version}`);
+  const install = installed.directory;
   const root = options.directory;
   if (!isAbsolute(root) || (options.sessionId && !/^[a-zA-Z0-9-]{12,100}$/.test(options.sessionId))) {
     throw new DomainError('INVALID_INPUT', 'DSH requires a managed absolute workspace');

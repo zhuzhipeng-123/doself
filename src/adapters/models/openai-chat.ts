@@ -2,7 +2,12 @@ import { z } from 'zod';
 import { DomainError, idSchema, parse } from '../../contracts/index.js';
 import type { ExecutionMaterial, InferenceReceipt, ModelProfile } from '../../contracts/execution.js';
 import { dreamScopeSchema } from '../../contracts/dream.js';
+import { agentHarnessSchema, agentTaskIdSchema } from '../../contracts/agent-task.js';
+import { modelProviderSchema } from '../../contracts/models.js';
 import { readBoundedResponse } from '../http/bounded-response.js';
+
+export const officialChatEndpoints = { deepseek: 'https://api.deepseek.com/chat/completions',
+  agnes: 'https://apihub.agnes-ai.com/v1/chat/completions' } as const;
 
 const connectionSchema = z.strictObject({
   provider: idSchema, model: idSchema, credentialEnv: z.string().regex(/^[A-Z][A-Z0-9_]+$/),
@@ -14,15 +19,28 @@ const connectionSchema = z.strictObject({
   guaranteedMaxUnits: z.number().int().positive(),
   maxOutputTokens: z.number().int().min(32).max(2048),
 });
-type ModelConnection = z.infer<typeof connectionSchema>;
+export type ModelConnection = z.infer<typeof connectionSchema>;
 const adequateBudget = (value: ModelConnection) => value.authorizedTotalUnits >= value.guaranteedMaxUnits &&
   value.guaranteedMaxUnits > value.maxOutputTokens;
 export const studioModelSchema = connectionSchema.extend({ authorizedToSendStudioRequests: z.literal(true),
   harness: z.enum(['direct', 'dsh', 'codex']).default('direct'),
   codexExecutable: z.string().min(1).optional(), authorizationEpoch: z.string().min(1).max(100).optional(),
+  authorizedConfiguredContextTaskIds: z.array(idSchema).max(100).optional(),
 }).refine(value => value.harness !== 'codex' || Boolean(value.codexExecutable), 'Codex needs an explicit executable')
   .refine(adequateBudget, 'Budget must allow request and reply');
 export type StudioModelConfig = z.infer<typeof studioModelSchema>;
+export const agentModelSchema = z.strictObject({
+  connection: connectionSchema.refine(adequateBudget, 'Budget must allow request and reply'),
+  authorizedTaskIds: z.array(agentTaskIdSchema).min(1).max(100)
+    .refine(ids => ids.length === new Set(ids).size),
+  authorizedConfiguredContextTaskIds: z.array(agentTaskIdSchema).max(100).optional(),
+  defaultHarness: agentHarnessSchema.default('direct'),
+  codexExecutable: z.string().min(1).optional(),
+  authorizationEpoch: z.string().min(1).max(100).optional(),
+}).refine(value => value.defaultHarness !== 'codex' || Boolean(value.codexExecutable), 'Codex needs an explicit executable')
+  .refine(value => value.authorizedConfiguredContextTaskIds?.every(id => value.authorizedTaskIds.includes(id)) ?? true,
+    'Context grants require task authorization');
+export type AgentModelConfig = z.infer<typeof agentModelSchema>;
 export const offerModelSchema = z.strictObject({ connection: connectionSchema.refine(adequateBudget, 'Budget must allow request and reply'),
   authorizedForOfferProbe: z.literal(true), paidBudgetAuthorized: z.boolean(), verifiedFreeQuotaRef: idSchema.optional(),
   accountAlias: idSchema.optional(), accountRegion: idSchema.optional(),
@@ -33,12 +51,38 @@ export const offerModelSchema = z.strictObject({ connection: connectionSchema.re
 export type OfferModelConfig = z.infer<typeof offerModelSchema>;
 export const dreamModelSchema = z.strictObject({ connection: connectionSchema.refine(adequateBudget, 'Budget must allow request and reply'),
   authorizedMemoryScopes: z.array(dreamScopeSchema).min(1).max(100), authorizationEpoch: z.string().min(1).max(100).optional(),
+  authorizedConfiguredContextScopes: z.array(dreamScopeSchema).max(100).optional(),
 });
 export type DreamModelConfig = z.infer<typeof dreamModelSchema>;
+
+const routedConnectionSchema = connectionSchema.omit({ endpoint: true }).extend({
+  provider: modelProviderSchema,
+}).refine(value => value.authorizedTotalUnits >= value.guaranteedMaxUnits && value.guaranteedMaxUnits > value.maxOutputTokens);
+const routedProfileSchema = z.strictObject({
+  connection: routedConnectionSchema,
+  authorizedTaskIds: z.array(agentTaskIdSchema).min(1).max(128).refine(items => new Set(items).size === items.length),
+  authorizedConfiguredContextTaskIds: z.array(agentTaskIdSchema).max(128).optional(),
+  studioHarness: agentHarnessSchema.default('direct'),
+  codexExecutable: z.string().min(1).optional(),
+  authorizedMemoryScopes: z.array(dreamScopeSchema).max(100).optional(),
+  authorizedConfiguredContextScopes: z.array(dreamScopeSchema).max(100).optional(),
+}).refine(profile => profile.studioHarness !== 'codex' || Boolean(profile.codexExecutable));
+export const modelCatalogSchema = z.strictObject({
+  profiles: z.array(routedProfileSchema).min(1).max(64).refine(items =>
+    new Set(items.map(({ connection: { provider, model } }) => `${provider}:${model}`)).size === items.length),
+  defaultProvider: modelProviderSchema.optional(),
+}).refine(value => !value.defaultProvider || value.profiles.some(item => item.connection.provider === value.defaultProvider));
+export type ModelCatalogConfig = z.infer<typeof modelCatalogSchema>;
 
 export class ModelRateLimit extends DomainError {
   constructor(readonly retryAfter?: string, readonly providerCode?: string) {
     super('RATE_LIMIT', '模型限流或额度不足');
+  }
+}
+
+export class ModelIdentityMismatch extends DomainError {
+  constructor(readonly reportedModel?: string) {
+    super('INCOMPATIBLE', '实际响应模型与配置不一致');
   }
 }
 
@@ -102,13 +146,19 @@ export function openAiChat(config: ModelConnection) {
       try { decoded = JSON.parse(Buffer.concat(parts).toString('utf8')); }
       catch { throw new DomainError('INVALID_INPUT', '模型返回的响应无法解析'); }
       const envelope = parse(response, decoded);
-      if (envelope.model !== selected.model) throw new DomainError('INCOMPATIBLE', '实际响应模型与配置不一致');
+      const reportedModel = envelope.model === selected.model ? undefined : envelope.model;
+      if (reportedModel && !(config.endpoint === officialChatEndpoints.agnes && selected.model === 'agnes-3.0-flash' &&
+        reportedModel === 'agnes-3.0-flash-angel')) {
+        const safeAgnesId = config.endpoint === officialChatEndpoints.agnes && /^agnes-[a-z0-9.-]{1,64}$/i.test(reportedModel);
+        throw new ModelIdentityMismatch(safeAgnesId ? reportedModel : undefined);
+      }
       let json: unknown;
       try { json = JSON.parse(envelope.choices[0]!.message.content); }
       catch { json = { invalid: true }; }
       const inputTokens = envelope.usage?.prompt_tokens;
       const outputTokens = envelope.usage?.completion_tokens;
       return { json, units: envelope.usage?.total_tokens ?? null, requestId: envelope.id,
+        ...(reportedModel && { reportedModel }),
         usage: inputTokens !== undefined && outputTokens !== undefined ? { inputTokens, outputTokens } : undefined };
     } finally {
       await reader.cancel().catch(() => undefined);

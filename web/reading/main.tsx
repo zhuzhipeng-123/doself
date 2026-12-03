@@ -5,21 +5,33 @@ import type { Article, ReadingAction, ReadingHttpPort, ReadingSection, ReadingVi
 import type { Run } from '../../src/contracts/control.js';
 import type { CapabilityEntry } from '../../src/contracts/capabilities.js';
 import { Studio } from './Studio.js';
+import { WechatAccounts } from './WechatAccounts.js';
 import { Inbox } from './Inbox.js';
 import { RunTrace } from '../components/RunTrace.js';
+import { RunFeedback } from '../components/RunFeedback.js';
 import { Memory } from '../memory/Memory.js';
 import { Briefings } from '../briefings/Briefings.js';
 import { DreamReview } from '../dream/DreamReview.js';
 import { TaskCenter } from '../tasks/TaskCenter.js';
 import { ChannelStatus } from '../components/ChannelStatus.js';
+import { Overview, runStateLabel } from '../console/Overview.js';
+import { DshWeb } from '../console/DshWeb.js';
+import { WorkbenchSettings } from '../console/WorkbenchSettings.js';
+import type { WorkspaceOverview } from '../../src/contracts/overview.js';
+import type { MouseEvent } from 'react';
 import './styles.css';
 
-type Screen = 'latest' | 'saved' | 'later' | 'runs' | 'capabilities' | 'studio' | 'inbox' | 'memory' | 'briefings' | 'dream' | 'tasks' | 'channels';
+type Screen = 'home' | 'latest' | 'saved' | 'later' | 'runs' | 'capabilities' | 'studio' | 'inbox' | 'memory' | 'briefings' | 'dream' | 'tasks' | 'channels' | 'dsh' | 'settings';
 type Evidence = ReturnType<ReadingHttpPort['evidence']>;
 const navigation: Record<Screen, string> = {
-  latest: '最新一期', saved: '收藏', later: '稍后读', runs: '运行记录', capabilities: '能力', studio: '工坊', inbox: '待答',
-  memory: '记忆', briefings: '免费活动', dream: '整理', tasks: '任务', channels: '渠道',
+  home: '工作台', latest: '最新一期', saved: '收藏', later: '稍后读', runs: '运行记录', capabilities: '能力', studio: '工坊', inbox: '收件箱',
+  memory: '记忆', briefings: '免费活动', dream: '整理', tasks: '任务', channels: '渠道', dsh: 'DSH', settings: '设置',
 };
+const primaryNavigation = ['home', 'tasks', 'inbox', 'studio', 'settings'] as const;
+const settingsNavigation = ['settings', 'channels', 'capabilities', 'dsh'] as const;
+const taskNavigation = ['tasks', 'runs', 'briefings', 'memory', 'dream'] as const;
+const readingScreens = ['latest', 'saved', 'later'] as const;
+const isReading = (screen: Screen) => readingScreens.some(target => target === screen);
 const runStatus: Record<Run['state'], string> = {
   queued: '排队中', running: '采集中', waiting_user: '等待确认', waiting_external: '等待外部响应',
   paused: '已暂停', succeeded: '已完成', failed: '采集失败', cancelled: '已取消',
@@ -31,12 +43,22 @@ const formatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Singapore',
 const date = (value: string | null) => value && Number.isFinite(Date.parse(value)) ? formatter.format(new Date(value)) : '—';
 
 function selectedScreen(): Screen {
-  const value = new URL(location.href).searchParams.get('view');
-  return value && Object.hasOwn(navigation, value) ? value as Screen : 'latest';
+  const url = new URL(location.href);
+  if (url.pathname === '/dsh') return 'dsh';
+  const value = url.searchParams.get('view');
+  return value && value !== 'dsh' && Object.hasOwn(navigation, value) ? value as Screen : url.pathname === '/reading' ? 'latest' : 'home';
+}
+
+function selectedRun() {
+  const value = new URL(location.href).searchParams.get('run');
+  return value && /^[a-f0-9-]{36}$/.test(value) ? value : undefined;
 }
 
 function screenUrl(screen: Screen) {
-  return screen === 'latest' ? '/reading' : `/reading?view=${screen}`;
+  if (screen === 'home') return '/';
+  if (screen === 'dsh') return '/dsh';
+  if (screen === 'latest') return '/reading';
+  return isReading(screen) ? `/reading?view=${screen}` : `/?view=${screen}`;
 }
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -92,19 +114,27 @@ function ArticleCard({ article, onAction, waiting, lead }: {
   </article>;
 }
 
-function Reading() {
+function Workspace() {
   const [data, setData] = useState<ReadingView>();
   const [screen, setScreen] = useState(selectedScreen);
-  const [runId, setRunId] = useState<string>();
+  const [overview, setOverview] = useState<WorkspaceOverview>();
+  const [overviewError, setOverviewError] = useState('');
+  const [overviewAttempt, setOverviewAttempt] = useState(0);
+  const [runId, setRunId] = useState(selectedRun);
   const [evidence, setEvidence] = useState<Evidence>();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
   const [url, setUrl] = useState('');
   const [title, setTitle] = useState('');
+  const [wechatAccountsOpen, setWechatAccountsOpen] = useState(false);
   const [tools, setTools] = useState<CapabilityEntry[]>([]);
   const [query, setQuery] = useState('');
   const requestSeq = useRef(0);
+  const readingScreen = isReading(screen);
+  const settingsScreen = settingsNavigation.some(item => item === screen);
+  const taskScreen = taskNavigation.some(item => item === screen);
+  const activeNav = settingsScreen ? 'settings' : readingScreen || taskScreen ? 'tasks' : screen;
   const busy = data?.runs.some(run => run.state === 'queued' || run.state === 'running') ?? false;
   const fetchView = useCallback(async () => {
     const sequence = ++requestSeq.current;
@@ -118,17 +148,37 @@ function Reading() {
   }, []);
 
   useEffect(() => {
-    fetchView().catch(fail);
-    const handleBack = () => setScreen(selectedScreen());
+    const handleBack = () => { setScreen(selectedScreen()); setRunId(selectedRun()); };
     window.addEventListener('popstate', handleBack);
     return () => window.removeEventListener('popstate', handleBack);
-  }, [fail, fetchView]);
+  }, []);
 
   useEffect(() => {
-    if (!busy) return;
+    if (readingScreen) fetchView().catch(fail);
+  }, [readingScreen, fail, fetchView]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const load = () => request<WorkspaceOverview>('/api/v1/overview', { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) { setOverview(value); setOverviewError(''); } })
+      .catch(cause => {
+        if (!controller.signal.aborted) setOverviewError(cause instanceof Error ? cause.message : '工作区状态读取失败');
+      });
+    void load();
+    const timer = ['home', 'runs'].includes(screen) ? window.setInterval(() => void load(), 3000) : undefined;
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [screen, overviewAttempt]);
+
+  function retryOverview() {
+    setOverviewError('');
+    setOverviewAttempt(attempt => attempt + 1);
+  }
+
+  useEffect(() => {
+    if (!readingScreen || !busy) return;
     const timer = window.setInterval(() => { fetchView().catch(fail); }, 700);
     return () => window.clearInterval(timer);
-  }, [busy, fail, fetchView]);
+  }, [readingScreen, busy, fail, fetchView]);
 
   useEffect(() => {
     if (!message) return;
@@ -180,12 +230,21 @@ function Reading() {
   function go(target: Screen) {
     if (target !== screen) history.pushState({}, '', screenUrl(target));
     setScreen(target);
+    if (target !== 'runs') setRunId(undefined);
+  }
+
+  function follow(event: MouseEvent<HTMLAnchorElement>, target: Screen) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (target === 'dsh' || screen === 'dsh') return;
+    event.preventDefault();
+    go(target);
   }
 
   function showRun(id: string) {
+    if (id !== runId || screen !== 'runs') history.pushState({}, '', `${screenUrl('runs')}&run=${encodeURIComponent(id)}`);
     if (id !== runId) setEvidence(undefined);
     setRunId(id);
-    go('runs');
+    setScreen('runs');
   }
 
   function cancel(run: Run) {
@@ -273,13 +332,33 @@ function Reading() {
 
   return <>
     <header className="masthead">
-      <div className="shell top-row">
-        <a className="brand" href="/reading"><span aria-hidden="true" className="brand-mark"><i /><i /><i /></span>DoSelf</a>
+      <div className="product-shell top-row">
+        <a className="brand" href="/" onClick={event => follow(event, 'home')}><span aria-hidden="true" className="brand-mark"><i /><i /><i /></span>DoSelf</a>
         <span className="local"><i aria-hidden="true" /> 本机工作区</span>
       </div>
     </header>
-    <main className="shell">
-      <div className="hero">
+    <main className="product-shell product-layout">
+      <nav className="workspace-navigation" aria-label="工作区导航">
+        <div className="navigation-group">
+          {primaryNavigation.map(target => <a href={screenUrl(target)} key={target}
+            aria-current={target === activeNav ? 'page' : undefined}
+            onClick={event => follow(event, target)}>{navigation[target]}
+            {target === 'inbox' && Boolean(overview?.waiting) && <span>{overview?.waiting}</span>}</a>)}
+        </div>
+      </nav>
+      <div className="product-content">
+      {settingsScreen && <nav className="workspace-subnav" aria-label="设置导航">
+        {settingsNavigation.map(target => <a key={target} href={screenUrl(target)} aria-current={target === screen ? 'page' : undefined}
+          onClick={event => follow(event, target)}>{target === 'settings' ? '首页配置' : navigation[target]}</a>)}
+      </nav>}
+      {taskScreen && <nav className="workspace-subnav" aria-label="任务导航">
+        {(['runs', 'memory'] as const).map(target => <a key={target} href={screenUrl(target)}
+          aria-current={target === screen || (target === 'memory' && screen === 'dream') ? 'page' : undefined}
+          onClick={event => follow(event, target)}>{navigation[target]}</a>)}
+      </nav>}
+      {screen === 'home' ? <Overview snapshot={overview} error={overviewError} retry={retryOverview} /> : screen === 'settings'
+        ? <WorkbenchSettings tasks={overview?.tasks} error={overviewError} retry={retryOverview} /> : <>
+      {readingScreen ? <div className="hero">
         <div>
           <h1>阅读收藏</h1>
           <p>{data?.latest ? `最新一期 · ${date(data.latest.createdAt)}` : '公众号文章和 AIHOT 精选新闻。'}</p>
@@ -289,22 +368,18 @@ function Reading() {
           <span aria-hidden="true" className={busy ? 'running-icon' : 'play-icon'} />
           {busy ? '采集中…' : '运行'}
         </button>
-      </div>
-      <nav className="navigation" aria-label="阅读视图">
-        {(Object.keys(navigation) as Screen[]).map(target => (
+      </div> : <h1 className="sr-only">{navigation[screen]}</h1>}
+      {readingScreen && <nav className="navigation" aria-label="阅读收藏">
+        {readingScreens.map(target => (
           <a href={screenUrl(target)} key={target} aria-current={target === screen ? 'page' : undefined}
-            onClick={event => {
-              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-              event.preventDefault();
-              go(target);
-            }}>{navigation[target]}{counts[target] !== undefined && <span>{counts[target]}</span>}</a>
+            onClick={event => follow(event, target)}>{navigation[target]}{counts[target] !== undefined && <span>{counts[target]}</span>}</a>
         ))}
-      </nav>
+      </nav>}
       {error && <p className="notice error" role="alert">{error}</p>}
       <span role="status" className={message ? 'toast' : 'sr-only'}>{message}</span>
-      <div className="workspace">
+      <div className={`workspace${readingScreen ? '' : ' workspace-wide'}`}>
         <section className="primary" aria-label={navigation[screen]}>
-          {screen === 'tasks' ? <TaskCenter request={request} viewRun={showRun} /> : screen === 'channels' ? <ChannelStatus request={request} viewRun={showRun} /> :
+          {screen === 'dsh' ? <DshWeb request={request} /> : screen === 'tasks' ? <TaskCenter request={request} viewRun={showRun} /> : screen === 'channels' ? <ChannelStatus request={request} viewRun={showRun} /> :
             screen === 'dream' ? <DreamReview request={request} viewRun={showRun} /> : screen === 'briefings' ? <Briefings request={request} viewRun={showRun} /> :
             screen === 'memory' ? <Memory request={request} /> : screen === 'inbox' ? <Inbox request={request} viewRun={showRun} /> :
             screen === 'studio' ? <Studio request={request} viewRun={showRun} /> : screen === 'capabilities' ? <>
@@ -314,7 +389,8 @@ function Reading() {
                 onChange={event => setQuery(event.target.value)} /></div>
             {!matched.length && <p className="empty">没有匹配的能力。</p>}
             <div className="article-stack">{matched.map(tool => <article className="article" key={tool.id}>
-              <div className="article-meta"><span>{tool.kind === 'cli' ? 'CLI' : 'Skill'}</span><code>{tool.id}</code><span>v{tool.version}</span></div>
+              <div className="article-meta"><span>{tool.kind === 'cli' ? 'CLI' : tool.kind === 'skill' ? 'Skill' : '自动化步骤'}</span>
+                <code>{tool.id}</code><span>v{tool.version}</span></div>
               <h3>{tool.name}</h3><p className="excerpt">{tool.description}</p>
               <p className="capability-command"><code>{tool.usage}</code></p>
               <div className="article-meta">
@@ -331,26 +407,36 @@ function Reading() {
             </article>)}</div>
           </> : screen === 'runs' ? <>
             <h2>运行记录</h2>
-            {!data?.runs.length && <p className="empty">首次运行后可在这里查看采集证据。</p>}
-            {data?.runs.map(run => <button type="button" className="run-row" key={run.id}
+            {overviewError && <p role="alert" className="notice error">{overviewError}</p>}
+            {!overview?.recent.length && !runId && !overviewError && <p className="empty">{overview ? '在任务页运行任务后，即可查看运行证据。' : '正在读取运行记录…'}</p>}
+            {overview?.recent.map(run => <button type="button" className="run-row" key={run.id}
               aria-expanded={run.id === runId} onClick={() => showRun(run.id)}>
-              <span>{date(run.createdAt)} · 修订 {run.revision}</span>
-              <span className={`status ${run.state}`}>{runStatus[run.state]}</span>
+              <span>{run.title} · {date(run.createdAt)} · 修订 {run.revision}</span>
+              <span className={`status ${run.state}`}>{run.taskId === 'reading' ? runStatus[run.state] : runStateLabel[run.state]}</span>
             </button>)}
             {evidence?.run.id === runId && evidence && <section className="evidence">
               <h3>运行证据</h3>
               <dl>
                 <dt>Run</dt><dd><code>{evidence.run.id}</code></dd>
                 <dt>状态</dt><dd>{evidence.run.state === 'running' && evidence.run.cancelRequested
-                  ? '正在取消' : runStatus[evidence.run.state]}</dd>
+                  ? '正在取消' : evidence.agent && evidence.run.state === 'running' ? '运行中'
+                    : evidence.agent && evidence.run.state === 'failed' ? '运行失败' : runStatus[evidence.run.state]}</dd>
                 <dt>模型调用</dt><dd>{evidence.run.modelCalls} 次</dd>
                 {evidence.observerFailures > 0 && <><dt>本机观测器失败</dt><dd>{evidence.observerFailures} 次</dd></>}
                 {evidence.edition && <><dt>产物</dt><dd><code>{evidence.edition.id}</code></dd>
                   <dt>SHA-256</dt><dd><code>{evidence.edition.hash}</code></dd></>}
               </dl>
+              {evidence.agent && <section>
+                <h4>Agent 结果</h4>
+                <p className="studio-state">{evidence.agent.execution.provider} · {evidence.agent.execution.model} · {evidence.agent.execution.harness}</p>
+                {evidence.agent.reply && <pre className="agent-answer">{evidence.agent.reply.answer}</pre>}
+                {evidence.run.reason && <p role="status">状态详情 · <code>{evidence.run.reason}</code></p>}
+              </section>}
               {['queued', 'running', 'waiting_user', 'paused'].includes(evidence.run.state) && !evidence.run.cancelRequested &&
                 <button type="button" className="quiet" disabled={pending} onClick={() => cancel(evidence.run)}>取消运行</button>}
               <RunTrace run={evidence.run} events={evidence.events} />
+              {evidence.feedback !== undefined && <RunFeedback key={evidence.run.id} runId={evidence.run.id}
+                current={evidence.feedback} request={request} />}
               {evidence.newsEditorial?.runId && <button type="button" className="quiet"
                 onClick={() => showRun(evidence.newsEditorial!.runId!)}>查看日报编辑运行</button>}
               {evidence.run.taskId === 'daily-news-editor' && evidence.run.parentRunId && <button type="button" className="quiet"
@@ -383,6 +469,10 @@ function Reading() {
               aria-labelledby={`section-${section}`}>
               <header className="reading-section-header"><h2 id={`section-${section}`}>{sectionNames[section]}</h2>
                 <span>{articles.length} 篇</span></header>
+              {section === 'wechat' && <details className="wechat-import" onToggle={event => setWechatAccountsOpen(event.currentTarget.open)}>
+                <summary>搜索与导入公众号</summary>
+                {wechatAccountsOpen && <WechatAccounts request={request} onImport={fetchView} />}
+              </details>}
               {section === 'wechat' && <details className="wechat-import">
                 <summary>添加公众号文章</summary>
                 <form className="link-form wechat-form" onSubmit={event => add(event, 'wechat')}>
@@ -405,9 +495,9 @@ function Reading() {
             </div>}
           </>}
         </section>
-        <aside className="sidebar" aria-label="采集概况">
+        {readingScreen && <aside className="sidebar" aria-label="采集概况">
           <section className="side-panel">
-            <h2>上次运行</h2>
+            <h2>上次阅读运行</h2>
             {latestRun ? <>
               <div className="side-row"><span className={`status ${latestRun.state}`}>{runStatus[latestRun.state]}</span>
                 <time dateTime={latestRun.createdAt}>{date(latestRun.createdAt)}</time></div>
@@ -430,10 +520,12 @@ function Reading() {
             <h2>待阅读提醒</h2>
             {data?.reminders.map(item => <p key={item.articleId}>{item.title}</p>)}
           </section>}
-        </aside>
+        </aside>}
+      </div>
+      </>}
       </div>
     </main>
   </>;
 }
 
-createRoot(document.getElementById('root')!).render(<Reading />);
+createRoot(document.getElementById('root')!).render(<Workspace />);

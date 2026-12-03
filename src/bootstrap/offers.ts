@@ -20,7 +20,7 @@ type Delivery = (run: Run, issue: OfferIssue, selected: ReadonlySet<string>) => 
 type ProbeInput = Omit<OfferProbe, 'configurationHash' | 'offerRevision'>;
 
 export function composeOffers(options: { control: Control; store: Store; config?: OffersConfig; model?: OfferModelConfig;
-  budget: BudgetLedger; now: () => number; delivery: Delivery; onError: (error: unknown) => void }) {
+  budget: BudgetLedger; now: () => number; delivery: Delivery; onError: (error: unknown) => void; permitsProbe?: () => boolean }) {
   const { control, store, now, model, budget, delivery, onError } = options;
   const config: OffersConfig = options.config ?? { officialDomains: {}, minimumByUnit: {}, claims: [] };
   const configurationRef = offerDigest(config);
@@ -76,6 +76,7 @@ export function composeOffers(options: { control: Control; store: Store; config?
     const idempotencyKey = offerDigest([input.artifactId, input.itemKey, input.requestId]);
     return control.startRun({ taskId: offerProbeTaskId, triggerId: 'offer-probe', principal: localPrincipal, cause: 'manual',
       idempotencyKey, hop: 0 }, run => {
+      if (options.permitsProbe?.() === false) throw new DomainError('DENIED', '活动核验须使用所选供应商的账户配置');
       const item = itemForProbe(input);
       store.createProbe(run.id, { ...input, configurationHash: modelRef, offerRevision: item.revision });
     });
@@ -95,6 +96,10 @@ export function composeOffers(options: { control: Control; store: Store; config?
     async function catalog() {
       const wanted = run.bindings.settings?.offerConfigurationRef;
       if (wanted && wanted !== configurationRef) throw new DomainError('CONFLICT', '活动来源配置已修改');
+      if (!sources.length && !config.claims.length) {
+        report({ kind: 'failed', code: 'MISSING_DEP', retryable: false, data: { modelCalls: 0, missing: 'offer-sources' } });
+        return;
+      }
       const checkedAt = now();
       const observed = await Promise.all(sources.map(async source => {
         const key = offerDigest(['offer-source', source.id, source.url]);
@@ -204,7 +209,9 @@ export function composeOffers(options: { control: Control; store: Store; config?
         inference = await inferDirect({ profile: chat.profile, taskId: offerProbeTaskId, budgetId: model.connection.budgetId,
           requestId: effectId, grants: [], materials: [{ taskId: offerProbeTaskId, kind: 'public',
             text: `Return only JSON {"nonce": ${nonce}, "answer": the numeric sum of ${left} and ${right}}.` }], beforeSend() {
-            if (heartbeat().cancelRequested) throw new DomainError('DENIED', '活动探针已取消');
+            if (heartbeat().cancelRequested || options.permitsProbe?.() === false) {
+              throw new DomainError('DENIED', '活动探针已取消或模型权限已收回');
+            }
             itemForProbe(job);
             if (quotaExpiresAt !== undefined && quotaExpiresAt <= now()) throw new DomainError('DENIED', '本次核验的免费额度证明已过期');
             report({ kind: 'model_requested', profile: chat.profile.id, effectId });
@@ -244,7 +251,9 @@ export function composeOffers(options: { control: Control; store: Store; config?
         validation: matched ? 'inference-confirmed' : 'invalid-output', failureCode: matched ? undefined : 'INVALID_INPUT',
         reason: matched ? '指定模型已完成推理，费用等待同请求的账单证据' : '模型已响应，答案没有通过核验' });
       const received = heartbeat();
-      report({ kind: 'effect_confirmed', effectId, origin: 'provider', evidenceRef: record.requestRef }, save);
+      report({ kind: 'effect_confirmed', effectId, origin: 'provider', evidenceRef: record.requestRef }, () => ({
+        ...save(), ...(inference.reportedModel && { reportedModel: inference.reportedModel }),
+      }));
       if (received.cancelRequested) { report({ kind: 'cancelled' }); return; }
       const cost = await account.billing(inference.requestId, now());
       if (cost) {
@@ -272,5 +281,5 @@ export function composeOffers(options: { control: Control; store: Store; config?
   }
 
   return { configurationRef, modelRef, profileId: chat?.profile.id, isWorker, execute, request, withProbe,
-    ready: () => Boolean(chat?.configured() && (model?.paidBudgetAuthorized || model?.quotaEndpoint)) };
+    ready: () => Boolean(options.permitsProbe?.() !== false && chat?.configured() && (model?.paidBudgetAuthorized || model?.quotaEndpoint)) };
 }

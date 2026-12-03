@@ -79,7 +79,8 @@ test('T06-C03 keeps concurrent tasks isolated when an observer throws and the ow
     second.resolve(result);
     await expect(page.locator('.evidence').getByText('已取消', { exact: true })).toBeVisible();
     await expect(page.getByText(check.id, { exact: true })).toHaveCount(0);
-    await page.getByRole('link', { name: '能力', exact: true }).click();
+    await page.getByRole('navigation', { name: '工作区导航' }).getByRole('link', { name: '设置', exact: true }).click();
+    await page.getByRole('navigation', { name: '设置导航' }).getByRole('link', { name: '能力', exact: true }).click();
     await page.getByRole('button', { name: '检查证据 · 已完成' }).click();
     await expect(page.getByText(check.id, { exact: true })).toBeVisible();
     expect(app.evidence(reading.id)).toMatchObject({ run: { state: 'cancelled' }, edition: null, observerFailures: 2 });

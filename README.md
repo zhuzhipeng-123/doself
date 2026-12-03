@@ -22,9 +22,9 @@ DoSelf 是一个 Windows 本机、单用户的 Agent 工作台。它把**任务�
 
 | 入口 | 当前公开快照 |
 | --- | --- |
-| **阅读** | 收录文章、拉取 AIHOT 公开订阅、收藏及稍后读。浏览器和 CLI 使用同一个本机服务，阅读运行的模型调用数为零。 |
-| **任务** | 以配置登记可信本机模块，运行、停用或换版，每个 Run 记录当时的任务修订和执行证据。 |
-| **工坊** | 用 `@` 选择阅读任务，修改收录规则，独立评测后审批。可配置 DSH、Codex 或直接模型入口。 |
+| **阅读** | 从公开原文导入公众号及文章，按名称、别名或账号标识查找本机已导入及已核验的公众号。也可拉取 AIHOT 公开订阅、收藏和稍后读。阅读运行的模型调用数为零。 |
+| **任务** | 登记可信本机模块、创建普通 Agent、为任务配置模型。每个 Run 记录任务修订和执行证据。 |
+| **工坊** | 用 `@` 选择任务，修改阅读规则或评测声明式自动化。可启停已登记的改进计划，通过独立评测后由用户批准发布。可配置 DSH、Codex 或直接模型入口。 |
 | **记忆与恢复** | 按任务或全局管理记忆，回看和恢复修订。SQLite 支持一致性备份和新目录恢复。 |
 | **渠道与活动** | 飞书、微信桥及免费活动核验各有独立配置与验收。真实账号、手机送达和供应商账单需要各自验证。 |
 
@@ -33,18 +33,19 @@ DoSelf 是一个 Windows 本机、单用户的 Agent 工作台。它把**任务�
 需要 Windows、Node.js **24.12.0**、npm 和 Python **3.11**。默认阅读收藏可以直接使用，工坊的模型和手机渠道在配置后启用。
 
 ```powershell
-git clone https://github.com/zhuzhipeng-123/doself.git
+git clone --branch codex/studio-review https://github.com/zhuzhipeng-123/doself.git
 Set-Location doself
 npm ci
 npm run build
 npm run start
 ```
 
-打开终端显示的地址，默认是 [127.0.0.1:4786/reading](http://127.0.0.1:4786/reading)。另开一个 PowerShell 可使用同一服务。
+打开终端显示的工作台地址，默认是 [127.0.0.1:4786](http://127.0.0.1:4786/)。阅读收藏从任务页打开，也可直接进入 [阅读页](http://127.0.0.1:4786/reading)。另开一个 PowerShell 可使用同一服务。
 
 ```powershell
 npm run cli -- reading run --wait
 npm run cli -- reading list --section saved
+npm run cli -- reading wechat-search 卡兹克
 npm run cli -- tasks list
 ```
 

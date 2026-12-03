@@ -8,10 +8,10 @@ export type ModelProfile = {
   guaranteedMaxUnits?: number;
 };
 
-export type MaterialKind = 'public' | 'collection' | 'memory' | 'chat' | 'studio' | 'news';
+export type MaterialKind = 'public' | 'collection' | 'memory' | 'chat' | 'studio' | 'news' | 'agent-instruction';
 export type ExecutionMaterial = { taskId: string; kind: MaterialKind; text: string };
 export type ModelGrant = { taskId: string; profileId: string; materialKinds: readonly MaterialKind[] };
-export type InferenceReceipt = { json: unknown; units: number | null; requestId?: string;
+export type InferenceReceipt = { json: unknown; units: number | null; requestId?: string; reportedModel?: string;
   usage?: { inputTokens: number; outputTokens: number } };
 
 export function prepareModelInput(taskId: string, profileId: string, materials: readonly ExecutionMaterial[], grants: readonly ModelGrant[]) {

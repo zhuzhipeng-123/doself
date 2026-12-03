@@ -52,6 +52,12 @@ function configureLocalProvider(baseUrl: string) {
       url.username || url.password || url.search || url.hash) throw new DomainError('DENIED', 'Codex requires the local DoSelf model relay');
   return [
     '-c', 'approval_policy="never"',
+    '-c', 'web_search="disabled"',
+    '-c', 'check_for_update_on_startup=false',
+    '-c', 'analytics.enabled=false',
+    '-c', 'feedback.enabled=false',
+    '-c', 'features.apps=false',
+    '-c', 'features.plugins=false',
     '-c', 'model_provider="doself_local"',
     '-c', 'model_providers.doself_local.name="DoSelf bounded relay"',
     '-c', `model_providers.doself_local.base_url=${JSON.stringify(baseUrl)}`,

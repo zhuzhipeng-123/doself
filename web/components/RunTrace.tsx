@@ -8,8 +8,10 @@ const stepKinds = { deterministic: '固定步骤', model: '模型', harness: 'Ha
 
 export function RunTrace({ run, events }: { run: Run; events: RunEvent[] }) {
   const observed = new Set(events.filter(event =>
-    (event.type === 'tool.started' || event.type === 'tool.exited' || event.type === 'skill.loaded') &&
-    (event.origin === 'process' || event.origin === 'harness') &&
+    (((event.type === 'tool.started' || event.type === 'tool.exited' || event.type === 'skill.loaded') &&
+      (event.origin === 'process' || event.origin === 'harness')) ||
+      (event.type === 'harness.completed' && event.origin === 'harness') ||
+      (event.type === 'run.effect_confirmed' && event.origin === 'provider')) &&
     typeof event.data.capabilityId === 'string').map(event => event.data.capabilityId));
 
   return <>

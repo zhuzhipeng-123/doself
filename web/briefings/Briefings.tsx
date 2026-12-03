@@ -46,6 +46,9 @@ export function Briefings({ request, viewRun }: { request: Request; viewRun: (id
       for (let attempt = 0; attempt < 180 && !signal.aborted; attempt++) {
         const { run: current } = await request<{ run: Run }>(`/api/v1/runs/${launched.run.id}`, { signal });
         setRun(current);
+        if (current.state === 'failed' && current.reason === 'MISSING_DEP') {
+          throw new Error('缺少免费活动来源。配置 DOSELF_OFFERS_FILE 后可以重新生成。');
+        }
         if (current.state === 'failed' || current.state === 'cancelled' || current.reason === 'RECONCILIATION_REQUIRED') {
           throw new Error('本次生成已暂停或结束，请打开运行证据查看原因。');
         }

@@ -10,16 +10,23 @@ import { Control } from '../control/index.js';
 import { SqliteControlStore } from '../adapters/storage/control.js';
 import { ReadingStore } from '../adapters/storage/reading.js';
 import { runFeedCli } from '../adapters/http/reading/feed.js';
+import { readWechatArticle } from '../adapters/http/reading/wechat.js';
+import { khazixAccount, publicWechatDirectory, searchWechatAccounts, wechatOriginal } from '../../plugins/reading/wechat.js';
 import { chooseEdition, defaultSources, feedPlugin, normalizeArticleUrl, sectionForItem, wechatCatalog, wechatCatalogId } from '../../plugins/reading/index.js';
 import { capabilityDirectory, feedCheckTaskId } from '../../plugins/capabilities/index.js';
 import { createStudioSessions } from '../../plugins/studio/sessions.js';
 import { createReadingReleases } from '../../plugins/studio/reading-release.js';
 import { readingEvaluator } from '../../plugins/studio/evaluate-reading.js';
 import { isolatedReading } from '../../plugins/studio/isolated-reading.js';
+import { isolatedAutomation } from '../../plugins/studio/isolated-automation.js';
+import { automationReleases } from '../../plugins/studio/automation-release.js';
+import { automationBindingSchema, automationSettingKey } from '../contracts/automation.js';
 import { memoryRevisions } from '../../plugins/memory/revisions.js';
 import { localMemory } from '../../plugins/memory/local.js';
+import { contextRevisions } from '../../plugins/context/revisions.js';
+import { createSqliteContextStore } from '../adapters/storage/context.js';
 import { sqliteMemoryStore } from '../adapters/storage/memory.js';
-import type { MemoryHttpPort } from '../contracts/memory.js';
+import type { MemoryHttpPort, MemoryRetriever } from '../contracts/memory.js';
 import { newsEditorTaskId, newsTaskId, offerProbeTaskId, offersTaskId } from '../contracts/briefing.js';
 import type { BriefingKind, OfferIssue, OffersConfig } from '../contracts/briefing.js';
 import { sqliteBriefings } from '../adapters/storage/briefings.js';
@@ -34,17 +41,29 @@ import { dispatchChannel } from '../control/interaction/channel.js';
 import { sqliteStudioDevelopment } from '../adapters/storage/studio-development.js';
 import { createBudgetLedger } from '../adapters/storage/budget.js';
 import { openAiChat } from '../adapters/models/openai-chat.js';
-import type { DreamModelConfig, OfferModelConfig, StudioModelConfig } from '../adapters/models/openai-chat.js';
+import type { AgentModelConfig, DreamModelConfig, ModelCatalogConfig, OfferModelConfig, StudioModelConfig } from '../adapters/models/openai-chat.js';
 import { runStudioDevelopment } from './studio-development.js';
+import { composeEvolution } from './evolution.js';
+import type { EvolutionRule } from '../contracts/evolution.js';
 import { composeOffers } from './offers.js';
 import { createSqliteStudioStore } from '../adapters/storage/studio.js';
 import { createSqliteStudioReleaseStore } from '../adapters/storage/studio-release.js';
 import type { Run, TaskSpec } from '../contracts/control.js';
 import type { CapabilityEntry } from '../contracts/capabilities.js';
-import type { StudioPort, StudioReleasePort } from '../contracts/studio.js';
+import type { StudioAutomationCandidate, StudioAutomationPort, StudioDevelopmentJob, StudioPort, StudioReleasePort, StudioTarget } from '../contracts/studio.js';
 import { localTaskBinding } from '../contracts/tasks.js';
 import type { LocalTaskModule } from '../contracts/tasks.js';
 import { localTaskTimeoutMs, prepareLocalTasks, requireLocalBinding, runLocalTask } from './local-tasks.js';
+import { agentCreateSchema, agentSettingKey, agentSettingsSchema, agentUpdateSchema } from '../contracts/agent-task.js';
+import { sqliteAgentRuns } from '../adapters/storage/agent-runs.js';
+import { agentTaskSpec, composeAgentTasks } from './agent-tasks.js';
+import { inspectDshInstallation } from '../adapters/harness/dsh-install.js';
+import { createDshWeb } from '../adapters/harness/dsh-web.js';
+import type { OverviewRun, OverviewTask } from '../contracts/overview.js';
+import type { ModelProvider } from '../contracts/models.js';
+import { modelProviderSchema } from '../contracts/models.js';
+import { sqliteModelPolicies } from '../adapters/storage/model-policies.js';
+import { configurationRef, permittedModel, providerFor, registeredModels, selectConnection } from './model-routing.js';
 
 const isRetiredTask = (id: string) => id === newsTaskId || id === newsEditorTaskId || id.startsWith('rss-');
 const studioTaskId = 'studio-development';
@@ -66,11 +85,18 @@ export async function createReadingApp(options: {
   dreamModel?: DreamModelConfig;
   scheduleChannel?: ChannelName;
   studioModel?: StudioModelConfig;
+  agentModel?: AgentModelConfig;
+  modelCatalog?: ModelCatalogConfig;
   offerModel?: OfferModelConfig;
   sandbox?: CandidateSandbox;
   localTasks?: readonly LocalTaskModule[];
+  memoryRetriever?: MemoryRetriever;
+  evolutionRules?: readonly EvolutionRule[];
+  preview?: boolean;
+  dshWebPort?: number;
 }) {
   const localTasks = prepareLocalTasks(options.localTasks ?? [], reservedTask);
+  const dshWeb = createDshWeb(options.filename, options.dshWebPort ?? 4791);
   const store = new SqliteControlStore(options.filename);
   const readings = new ReadingStore(store.db, normalizeArticleUrl, chooseEdition, sectionForItem);
   const kernel = new Kernel();
@@ -90,19 +116,52 @@ export async function createReadingApp(options: {
   let closed = false;
   let studio: StudioPort;
   let releases: StudioReleasePort;
+  let studioAutomation: StudioAutomationPort;
+  let evolution: ReturnType<typeof composeEvolution>;
   let memory: MemoryHttpPort;
+  let context: ReturnType<typeof contextRevisions>;
   let briefings: ReturnType<typeof sqliteBriefings>;
   let offers: ReturnType<typeof composeOffers>;
   let dream: ReturnType<typeof composeDreaming>;
   let channels: ReturnType<typeof sqliteChannels>;
   let development: ReturnType<typeof sqliteStudioDevelopment>;
   let budget: ReturnType<typeof createBudgetLedger>;
+  let agents: ReturnType<typeof composeAgentTasks>;
   const isolated = options.sandbox && isolatedReading(options.sandbox);
-  const chat = options.studioModel && openAiChat(options.studioModel);
-  const studioConfigurationHash = options.studioModel && createHash('sha256').update(JSON.stringify(options.studioModel)).digest('hex');
+  const automationSandbox = options.sandbox && isolatedAutomation(options.sandbox);
+  const memoryRetriever = options.memoryRetriever ?? 'scan';
+  const profiles = registeredModels(options.modelCatalog);
+  const defaultProvider = options.modelCatalog?.defaultProvider;
+  const agentProfiles: AgentModelConfig[] = [...(options.agentModel ? [options.agentModel] : []), ...profiles.map(profile => ({
+    connection: profile.connection, authorizedTaskIds: profile.authorizedTaskIds,
+    authorizedConfiguredContextTaskIds: profile.authorizedConfiguredContextTaskIds,
+    defaultHarness: 'direct' as const, codexExecutable: profile.codexExecutable,
+  }))];
+  const studioProfiles: StudioModelConfig[] = [...(options.studioModel ? [options.studioModel] : []), ...profiles
+    .filter(profile => profile.authorizedTaskIds.includes(studioTaskId))
+    .map(profile => ({ ...profile.connection, authorizedToSendStudioRequests: true as const,
+      harness: profile.studioHarness, codexExecutable: profile.codexExecutable,
+      authorizedConfiguredContextTaskIds: profile.authorizedConfiguredContextTaskIds }))];
+  const studioChoices = studioProfiles.map(model => ({ model, connection: model, chat: openAiChat(model), hash: configurationRef(model) }));
+  const dreamProfiles: DreamModelConfig[] = [...(options.dreamModel ? [options.dreamModel] : []),
+    ...profiles.filter(profile => profile.authorizedMemoryScopes?.length).map(profile => ({ connection: profile.connection,
+      authorizedMemoryScopes: profile.authorizedMemoryScopes!, authorizedConfiguredContextScopes: profile.authorizedConfiguredContextScopes }))];
+  const policies = sqliteModelPolicies(store.db, work => store.transaction(work), id => {
+    if (isRetiredTask(id)) throw new DomainError('DENIED', '任务已暂停');
+    return control.task(id);
+  });
+  function studioChoice(frozen?: string) {
+    const policy = policies.read(studioTaskId);
+    return frozen ? studioChoices.find(item => item.hash === frozen && permittedModel(policy, item.connection)) :
+      selectConnection(policy, studioChoices, defaultProvider, item => item.chat.configured());
+  }
   const registeredTaskIds = new Set<string>();
+  const automationIds = new Set<string>();
+  const agentIds = new Set<string>();
+  const newTaskAvailable = (id: string) => id !== 'global' && !reservedTask(id) && !store.task(id);
   const timezone = 'Asia/Singapore';
   let schedulerCursor = now() - 86_400_000;
+  let moduleSchedulerCursor = schedulerCursor;
   let dreamCursor = schedulerCursor;
 
   function ensureTask(taskId: string, title: string, capability = feedCapability, settings?: TaskSpec['settings']) {
@@ -140,6 +199,12 @@ export async function createReadingApp(options: {
       control.createTask(id, spec);
     } catch (error) { if (!(error instanceof DomainError && error.code === 'CONFLICT')) throw error; }
   }
+  function ensureStudioTask(choice = studioChoice()) {
+    const harness = choice?.model.harness;
+    ensureModelTask(studioTaskId, '工坊候选生成', harness === 'codex' ? 'codex-policy@1'
+      : harness === 'dsh' ? 'dsh-policy@1' : 'studio-model@1',
+    choice && { harness: choice.model.harness, configurationHash: choice.hash, profile: choice.chat.profile.id });
+  }
 
   function ensureOffersTask() {
     const current = store.task(offersTaskId);
@@ -153,7 +218,10 @@ export async function createReadingApp(options: {
   }
 
   try {
-    store.transaction(() => readings.migrate());
+    store.transaction(() => {
+      readings.migrate();
+      if (localCatalogId) readings.saveWechatAccount(khazixAccount);
+    });
     await kernel.enable([feedPlugin(options.collect ?? (request => runFeedCli(request))), ...localTasks.plugins]);
     for (const task of store.tasks()) {
       if (task.enabled && isRetiredTask(task.id)) control.setEnabled(task.id, false);
@@ -166,45 +234,67 @@ export async function createReadingApp(options: {
     channels = sqliteChannels(store.db, work => store.transaction(work));
     development = sqliteStudioDevelopment(store.db, work => store.transaction(work));
     budget = createBudgetLedger(store.db, work => store.transaction(work));
-    if (options.studioModel) budget.ensure(options.studioModel.budgetId, options.studioModel.authorizedTotalUnits);
-    if (options.offerModel) {
-      const profile = options.offerModel.connection;
-      if (profile.budgetId === options.studioModel?.budgetId) throw new DomainError('CONFLICT', '工坊和活动核验需要独立预算');
-      budget.ensure(profile.budgetId, profile.authorizedTotalUnits);
+    const connections = [options.studioModel, options.offerModel?.connection, options.dreamModel?.connection,
+      options.agentModel?.connection, ...profiles.map(profile => profile.connection)].filter(connection => connection !== undefined);
+    if (new Set(connections.map(connection => connection.budgetId)).size !== connections.length) {
+      throw new DomainError('CONFLICT', '模型配置的预算编号重复');
     }
-    if (options.dreamModel) {
-      const profile = options.dreamModel.connection;
-      if ([options.studioModel?.budgetId, options.offerModel?.connection.budgetId].includes(profile.budgetId)) {
-        throw new DomainError('CONFLICT', '记忆整理需要独立模型预算');
-      }
-      budget.ensure(profile.budgetId, profile.authorizedTotalUnits);
-    }
+    for (const profile of connections) budget.ensure(profile.budgetId, profile.authorizedTotalUnits);
     offers = composeOffers({ control, store: briefings, config: options.offers, model: options.offerModel, budget, now,
-      delivery: deliverOffers, onError: errorHandler });
+      delivery: deliverOffers, onError: errorHandler, permitsProbe: () => Boolean(options.offerModel &&
+        selectConnection(policies.read(offerProbeTaskId), [options.offerModel], defaultProvider)) });
     ensureOffersTask();
-    ensureModelTask(studioTaskId, '工坊候选生成', options.studioModel?.harness === 'codex' ? 'codex-policy@1'
-      : options.studioModel?.harness === 'dsh' ? 'dsh-policy@1' : 'studio-model@1',
-    options.studioModel && studioConfigurationHash && chat ? { harness: options.studioModel.harness,
-      configurationHash: studioConfigurationHash, profile: chat.profile.id } : undefined);
+    ensureStudioTask();
     ensureModelTask(offerProbeTaskId, '免费活动 API 核验', 'offer-model@1', offers.modelRef && offers.profileId ? {
       harness: 'direct', configurationHash: offers.modelRef, profile: offers.profileId,
     } : undefined);
-    const versionedMemory = memoryRevisions(sqliteMemoryStore(store.db, work => store.transaction(work)), at);
+    const versionedMemory = memoryRevisions(sqliteMemoryStore(store.db, work => store.transaction(work), memoryRetriever), at);
     memory = localMemory(versionedMemory, id => Boolean(store.task(id)), localPrincipal);
+    context = contextRevisions(createSqliteContextStore(store.db, work => store.transaction(work)),
+      id => Boolean(store.task(id)) && !isRetiredTask(id), localPrincipal, at);
+    agents = composeAgentTasks({ filename: options.filename, configs: agentProfiles, policy: policies.read, defaultProvider, control, budget, context,
+      runs: sqliteAgentRuns(store.db) });
     dream = composeDreaming({ control, listTasks: () => store.tasks(), hasTask: id => Boolean(store.task(id)),
-      store: sqliteDream(store.db, work => store.transaction(work)), memory: versionedMemory, budget, profile: options.dreamModel,
+      store: sqliteDream(store.db, work => store.transaction(work)), memory: versionedMemory, context, budget,
+      profiles: dreamProfiles, policy: policies.read, defaultProvider,
       readingDailyHour: options.dreamHour, readingAutoMerge: options.dreamAutoMerge, now, onError: errorHandler });
     studio = createStudioSessions(createSqliteStudioStore(store.db, work => store.transaction(work)), () => {
       const task = control.task(readingTaskId);
-      return [{ taskId: task.id, baseRevision: task.revision, title: '阅读收藏', enabled: task.enabled }];
-    }, at, () => Boolean(chat?.configured()));
+      const visible: StudioTarget[] = [{ taskId: task.id, baseRevision: task.revision, title: '阅读收藏', enabled: task.enabled }];
+      for (const id of automationIds) {
+        const task = control.task(id);
+        const spec = control.taskRevision(id, task.revision);
+        visible.push({ taskId: id, baseRevision: task.revision, title: spec.title, timezone: spec.timezone,
+          kind: 'automation', enabled: task.enabled });
+      }
+      return visible;
+    }, at, () => Boolean(studioChoice()?.chat.configured()), newTaskAvailable);
     const lockDigest = options.lockDigest ?? createHash('sha256').update(await readFile('package-lock.json')).digest('hex');
     releases = createReadingReleases(createSqliteStudioReleaseStore(store.db, work => store.transaction(work)),
       studio, control, readingEvaluator(chooseEdition, lockDigest), at, isolated?.compatible);
+    const automation = automationReleases(createSqliteStudioReleaseStore<StudioAutomationCandidate>(store.db, work => store.transaction(work), 'automation'),
+      studio, { current: id => store.task(id), taskRevision: control.taskRevision.bind(control),
+        createTask: control.createTask.bind(control), changeTask: control.changeTask.bind(control) },
+      { isolated: automationSandbox, lockDigest, now: at, principal: localPrincipal, newTaskAvailable,
+        evolution: { assertReady: id => evolution.assertReady(id), recordApproval: id => evolution.recordApproval(id) } });
+    evolution = composeEvolution(store, control, automation, automationSandbox, at);
+    studioAutomation = { ...automation, approve(id, input) {
+      const release = automation.approve(id, input);
+      automationIds.add(release.taskId);
+      return release;
+    } };
     if (localTasks.entries.length) control.registerLocalTasks(localTasks.entries);
     for (const task of store.tasks()) {
-      if (!reservedTask(task.id) && localTaskBinding(control.taskRevision(task.id, task.revision))) registeredTaskIds.add(task.id);
+      if (reservedTask(task.id)) continue;
+      const spec = control.taskRevision(task.id, task.revision);
+      if (localTaskBinding(spec)) registeredTaskIds.add(task.id);
+      else if (spec.settings?.[automationSettingKey] !== undefined) automationIds.add(task.id);
+      else if (spec.kind === 'agent' && spec.settings?.[agentSettingKey] !== undefined) agentIds.add(task.id);
     }
+    for (const rule of options.evolutionRules ?? []) {
+      if (!automationIds.has(rule.taskId)) throw new DomainError('DENIED', '进化规则需要已发布的工坊自动化任务');
+    }
+    for (const rule of options.evolutionRules ?? []) evolution.registerRule(rule, { preserveActivation: true });
   } catch (error) {
     try {
       await kernel.close();
@@ -236,6 +326,15 @@ export async function createReadingApp(options: {
   async function prepareCandidate(sessionId: string, input: unknown) {
     const { policy, isolation } = await assessCandidate(sessionId, input);
     return releases.prepare(sessionId, policy, undefined, isolation);
+  }
+
+  function validateStudioTarget(job: Pick<StudioDevelopmentJob, 'taskId' | 'baseRevision' | 'kind'>) {
+    if (job.kind === 'automation' && !automationSandbox) {
+      throw new DomainError('DENIED', '工坊自动化需要已验证的 Windows 隔离环境');
+    }
+    if (job.baseRevision === 0 ? !newTaskAvailable(job.taskId) : store.task(job.taskId)?.revision !== job.baseRevision) {
+      throw new DomainError('CONFLICT', '任务修订已变化');
+    }
   }
 
   function delivery(run: Run, text: string) {
@@ -271,8 +370,11 @@ export async function createReadingApp(options: {
         return;
       }
       if (run.taskId === studioTaskId) {
+        const frozen = development.get(run.id);
+        const choice = frozen && studioChoice(frozen.configurationHash);
         await runStudioDevelopment(run, lease, { filename: options.filename, control, jobs: development, budget,
-          releases, assess: assessCandidate, model: options.studioModel, chat, configurationHash: studioConfigurationHash });
+          releases, assess: assessCandidate, context, automation: studioAutomation, validateTarget: validateStudioTarget,
+          model: choice?.model, chat: choice?.chat, configurationHash: choice?.hash });
         return;
       }
       if (run.taskId === channelDemoTaskId) {
@@ -293,6 +395,26 @@ export async function createReadingApp(options: {
       }
       if (registeredTaskIds.has(run.taskId)) {
         await runLocalTask(control, kernel, run, lease, localTasks.loaded.get(run.taskId));
+        return;
+      }
+      if (agentIds.has(run.taskId)) {
+        await agents.execute(run, lease);
+        return;
+      }
+      if (automationIds.has(run.taskId)) {
+        const binding = parse(automationBindingSchema, run.bindings.settings?.[automationSettingKey]);
+        if (!automationSandbox || binding.withdrawn) throw new DomainError('DENIED', '该自动化需要已验证的 Windows 隔离环境');
+        const steps = run.bindings.steps.map(step => step.capability);
+        lease = control.report(lease, { kind: 'event', type: 'sandbox.started',
+          data: { phase: 'execution', candidateHash: binding.candidateHash, capabilities: steps } }).lease;
+        const produced = await automationSandbox.execute(binding);
+        const heartbeat = control.heartbeat(lease);
+        lease = heartbeat.lease;
+        if (heartbeat.cancelRequested) { control.report(lease, { kind: 'cancelled' }); return; }
+        if (heartbeat.pauseRequested) { control.report(lease, { kind: 'checkpoint', checkpoint: 'automation:restart' }); return; }
+        lease = control.report(lease, { kind: 'event', type: 'sandbox.completed', evidenceRef: produced.ref,
+          data: { phase: 'execution', exitCode: 0, capabilities: steps, itemCount: produced.items.length } }).lease;
+        control.report(lease, { kind: 'succeeded', data: { result: produced.items, modelCalls: 0 } });
         return;
       }
       const checking = run.taskId === feedCheckTaskId;
@@ -371,7 +493,7 @@ export async function createReadingApp(options: {
     try {
       for (const run of control.recover()) observe(run.id);
       drainChannels();
-      for (const taskId of [...taskIds, ...dream.taskIds(), ...registeredTaskIds]) {
+      for (const taskId of [...taskIds, ...dream.taskIds(), ...registeredTaskIds, ...automationIds, ...agentIds]) {
         if (inFlight.has(taskId)) continue;
         const runs = control.runs(taskId);
         if (runs.some(run => run.state === 'running')) continue;
@@ -476,6 +598,36 @@ export async function createReadingApp(options: {
     schedulerCursor = through;
   }
 
+  function startModule(id: string, key: string, triggerId: string, cause: string, slot?: string) {
+    const owner = localTasks.loaded.get(id);
+    if (!owner) throw new DomainError('DENIED', '任务模块未装载');
+    const result = control.startRun({ taskId: id, triggerId, principal: localPrincipal, cause, idempotencyKey: key, logicalSlot: slot, hop: 0 },
+      run => { requireLocalBinding(run.bindings, owner); context.pin(id, run.id); }, { defaultTimeoutMs: localTaskTimeoutMs });
+    drain();
+    if (result.disposition !== 'duplicate') observe(result.run.id);
+    return result;
+  }
+
+  function moduleSlot(taskId: string, from: number, to: number) {
+    const task = store.task(taskId);
+    const owner = localTasks.loaded.get(taskId);
+    if (!task?.enabled || !owner) return undefined;
+    const spec = control.taskRevision(taskId, task.revision);
+    const { daily } = requireLocalBinding(spec, owner);
+    if (!daily) return undefined;
+    const [slot] = dailySlots({ ...daily, timezone: spec.timezone, from, to, policy: 'latest', limit: 1 });
+    return slot && { taskId, slot, revision: task.revision, title: spec.title, timezone: spec.timezone };
+  }
+
+  function scheduleModules() {
+    const through = now();
+    for (const taskId of localTasks.loaded.keys()) {
+      const due = moduleSlot(taskId, moduleSchedulerCursor, through);
+      if (due) startModule(taskId, due.slot, `schedule-local:${taskId}`, 'schedule', due.slot);
+    }
+    moduleSchedulerCursor = through;
+  }
+
   function startDream(key: string, scope?: string, slot?: string) {
     const result = dream.start(key, scope, slot);
     drain();
@@ -489,26 +641,100 @@ export async function createReadingApp(options: {
     dreamCursor = through;
   }
 
-  function taskSummary(id: string) {
+  function taskSummary(id: string, recent = control.runs(id).slice(0, 8)) {
     const task = control.task(id);
     const spec = control.taskRevision(id, task.revision);
     const frozen = localTaskBinding(spec);
     const loaded = localTasks.loaded.get(id);
     const module = frozen && { moduleLoaded: loaded?.pluginId === frozen.pluginId && loaded?.version === frozen.version };
-    return { task, spec, recent: control.runs(id).slice(0, 8), ...module };
+    const automated = automationBindingSchema.safeParse(spec.settings?.[automationSettingKey]).data;
+    const isolation = automated && { isolationReady: Boolean(automationSandbox?.compatible(automated)) };
+    const execution = agentIds.has(id) ? agents.resolveExecution(id, spec) : undefined;
+    const agent = agentIds.has(id) && { agent: execution ? { ready: true, harness: execution.harness,
+      provider: execution.provider, model: execution.model } : { ready: false } };
+    return { task, spec, recent, daily: frozen?.daily, ...module, ...isolation, ...agent };
+  }
+
+  function ownsRun(run: Run) {
+    return run.principal === localPrincipal || (run.principal === undefined && [readingTaskId, feedCheckTaskId].includes(run.taskId));
   }
 
   function recordedRun(id: string): Run {
     const run = control.run(id);
-    const ownsLegacyRun = run.principal === undefined && [readingTaskId, feedCheckTaskId].includes(run.taskId);
-    if (run.principal !== localPrincipal && !ownsLegacyRun) throw new DomainError('NOT_FOUND', 'Run not found');
+    if (!ownsRun(run)) throw new DomainError('NOT_FOUND', 'Run not found');
     return run;
   }
 
   const port: ReadingHttpPort = {
+    dshWeb,
+    modelPolicies: {
+      providers: () => modelProviderSchema.options.map(provider => {
+        const connections = [options.studioModel, options.agentModel?.connection, options.dreamModel?.connection,
+          options.offerModel?.connection, ...profiles.map(profile => profile.connection)]
+          .filter(item => item && providerFor(item) === provider);
+        return { provider, models: [...new Set(connections.map(item => item!.model))],
+          credentialReady: connections.some(item => Boolean(process.env[item!.credentialEnv])) };
+      }),
+      read(id) { control.task(id); return policies.read(id); },
+      update: policies.update,
+    },
+    async overview() {
+      const installed = await inspectDshInstallation();
+      const instant = now();
+      const runs = store.runs().filter(run => ownsRun(run) && !isRetiredTask(run.taskId));
+      const summarize = ({ id, taskId, revision, state, createdAt, bindings }: Run): OverviewRun =>
+        ({ id, taskId, revision, state, createdAt, title: bindings.title });
+      const latest = new Map<string, OverviewRun>();
+      for (const run of runs) if (!latest.has(run.taskId)) latest.set(run.taskId, summarize(run));
+      const summaries = store.tasks().filter(task => !isRetiredTask(task.id)).map(task => taskSummary(task.id, []));
+      const availableStudio = studioChoice();
+      const studioHarness = (availableStudio ?? selectConnection(policies.read(studioTaskId), studioChoices, defaultProvider))?.model.harness;
+      const tasks = summaries.map(({ task, spec, moduleLoaded, isolationReady, agent }): OverviewTask => ({
+        id: task.id, title: spec.title, kind: spec.kind, revision: task.revision, latest: latest.get(task.id),
+        readiness: !task.enabled ? 'disabled' : moduleLoaded === false ? 'module-unavailable' : isolationReady === false
+          ? 'isolation-unavailable' : (agent?.ready === false || (task.id === studioTaskId && !availableStudio) ||
+            (task.id === offerProbeTaskId && !offers.ready())) ? 'model-unconfigured' : 'enabled',
+      }));
+      const usesDsh = summaries.some(({ task, spec, agent }) => {
+        const binding = agentSettingsSchema.safeParse(spec.settings?.[agentSettingKey]).data;
+        return agent && binding && agentProfiles.some(settings => settings.authorizedTaskIds.includes(task.id) &&
+          (binding.harness ?? settings.defaultHarness) === 'dsh');
+      });
+      const modelConnections = [
+        ...studioChoices.map(item => ['工坊', item.connection] as const),
+        ...agentProfiles.map(item => ['普通 Agent', item.connection] as const),
+        ...dreamProfiles.map(item => ['记忆整理', item.connection] as const), ['免费活动核验', options.offerModel?.connection] as const,
+      ];
+      const providerStatus = (provider: ModelProvider) => {
+        const current = modelConnections.filter(([, model]) => model && providerFor(model) === provider);
+        return { configuredFor: [...new Set(current.map(([name]) => name))],
+          credentialReady: current.some(([, model]) => model && Boolean(process.env[model.credentialEnv])) };
+      };
+      const issue = readings.latest();
+      return {
+        mode: options.preview ? 'preview' : 'local',
+        tasks, recent: runs.slice(0, 24).map(summarize),
+        active: runs.filter(run => ['queued', 'running', 'waiting_external'].includes(run.state)).length,
+        waiting: control.interactions(localPrincipal).filter(item => item.state === 'open' && Date.parse(item.expiresAt) > instant).length,
+        failures: runs.filter(run => run.state === 'failed' && Date.parse(run.createdAt) >= instant - 86_400_000).length,
+        reading: { articles: issue?.articles.length ?? 0, saved: readings.collection('saved').length,
+          later: readings.collection('later').length, updatedAt: issue?.createdAt ?? null },
+        channels: channels.runtimes(instant),
+        dsh: { availability: installed.availability, version: installed.version,
+          selectedFor: [...(studioHarness === 'dsh' ? ['工坊'] : []), ...(usesDsh ? ['普通 Agent'] : [])] },
+        agnes: providerStatus('agnes'), deepseek: providerStatus('deepseek'),
+      };
+    },
     studio,
     releases,
+    studioAutomation,
     memory,
+    memoryRetriever,
+    context: { ...context, snapshots(taskId, runId) {
+      recordedRun(runId);
+      return context.snapshots(taskId, runId);
+    } },
+    evolution,
     briefings: {
       list: kind => briefings.list(kind).map(offers.withProbe),
       start(kind: BriefingKind, key) {
@@ -527,44 +753,100 @@ export async function createReadingApp(options: {
     dream: { list: dream.list, settings: dream.settings, configure: dream.configure, start: startDream, decide: dream.decide },
     tasks: {
       list: () => store.tasks().filter(task => !isRetiredTask(task.id)).map(task => taskSummary(task.id)),
+      createAgent(input) {
+        const request = parse(agentCreateSchema, input);
+        if (!newTaskAvailable(request.taskId)) throw new DomainError('CONFLICT', '任务编号已存在或保留');
+        control.createTask(request.taskId, agentTaskSpec(request));
+        agentIds.add(request.taskId);
+        return taskSummary(request.taskId);
+      },
+      updateAgent(id, input) {
+        const request = parse(agentUpdateSchema, input);
+        if (!agentIds.has(id)) throw new DomainError('NOT_FOUND', '找不到可编辑的 Agent 任务');
+        control.changeTask(id, request.expectedRevision, agentTaskSpec(request));
+        return taskSummary(id);
+      },
       start(id, key) {
         if (id === readingTaskId) return port.run(key);
         if (id === feedCheckTaskId) return port.checkCapability(feedCapability, key);
         if (id === offersTaskId) return startOffers(key);
         if (dream.isWorker(id)) return startDream(key, dream.taskScope(id));
-        if (registeredTaskIds.has(id)) {
-          const owner = localTasks.loaded.get(id);
-          if (!owner) throw new DomainError('DENIED', '任务模块未装载');
-          const result = control.startRun({ taskId: id, triggerId: `local-task:${id}`,
-            principal: localPrincipal, cause: 'manual', idempotencyKey: key, hop: 0 },
-          run => requireLocalBinding(run.bindings, owner), { defaultTimeoutMs: localTaskTimeoutMs });
+        if (agentIds.has(id)) {
+          const result = control.startRun({ taskId: id, triggerId: `agent-task:${id}`, principal: localPrincipal,
+            cause: 'manual', idempotencyKey: key, hop: 0 }, run => { agents.pin(run); context.pin(id, run.id); },
+          { defaultTimeoutMs: 60_000 });
           drain();
           if (result.disposition !== 'duplicate') observe(result.run.id);
           return result;
+        }
+        if (automationIds.has(id)) {
+          const result = control.startRun({ taskId: id, triggerId: `automation:${id}`, principal: localPrincipal,
+            cause: 'manual', idempotencyKey: key, hop: 0 }, run => {
+            const binding = parse(automationBindingSchema, run.bindings.settings?.[automationSettingKey]);
+            if (binding.withdrawn || !automationSandbox?.compatible(binding)) {
+              throw new DomainError('DENIED', '该自动化需要已验证的 Windows 隔离环境');
+            }
+            context.pin(id, run.id);
+          }, { defaultTimeoutMs: localTaskTimeoutMs });
+          drain();
+          if (result.disposition !== 'duplicate') observe(result.run.id);
+          return result;
+        }
+        if (registeredTaskIds.has(id)) {
+          return startModule(id, key, `local-task:${id}`, 'manual');
         }
         throw new DomainError('DENIED', isRetiredTask(id) ? '该任务已停用' : '请从该任务的专用入口运行');
       },
       setEnabled(id, enabled) {
         if (isRetiredTask(id)) throw new DomainError('DENIED', '该任务已停用');
+        if (enabled && automationIds.has(id) && automationBindingSchema.parse(
+          control.taskRevision(id, control.task(id).revision).settings?.[automationSettingKey]).withdrawn) {
+          throw new DomainError('DENIED', '该任务已撤回，需要先在工坊批准发布');
+        }
         control.setEnabled(id, enabled);
         return taskSummary(id);
+      },
+    },
+    planner: {
+      list(ids) {
+        const through = now();
+        return ids.flatMap(id => {
+          const due = moduleSlot(id, through - 86_400_000, through);
+          return due ? [due] : [];
+        });
+      },
+      start(plannerId, id, request) {
+        const due = port.planner.list([id])[0];
+        if (!due || due.slot !== request.slot || due.revision !== request.expectedRevision) {
+          throw new DomainError('CONFLICT', '定时时槽或任务修订已发生变化');
+        }
+        const { run: { id: runId, taskId, revision, state, logicalSlot }, disposition } =
+          startModule(id, request.requestId, `planner:${plannerId}:${id}`, 'planner', due.slot);
+        return { run: { id: runId, taskId, revision, state, logicalSlot }, disposition };
       },
     },
     development: {
       prepareCandidate,
       async develop(sessionId, request) {
-        if (!chat?.configured() || !studioConfigurationHash) throw new DomainError('DENIED', '工坊模型未配置');
+        const choice = studioChoice();
+        if (!choice?.chat.configured()) throw new DomainError('DENIED', '工坊所选模型未配置');
         const session = studio.session(sessionId);
         if (request.taskId !== session.target.taskId || request.baseRevision !== session.target.baseRevision) {
           throw new DomainError('CONFLICT', '工坊任务或修订不匹配');
         }
+        validateStudioTarget(session.target);
         if (!session.messages.length) throw new DomainError('INVALID_INPUT', '先保存至少一条修改请求');
+        ensureStudioTask(choice);
         const idempotencyKey = createHash('sha256').update(JSON.stringify([sessionId, request.requestId])).digest('hex');
         const result = control.startRun({ taskId: studioTaskId, triggerId: 'studio', principal: localPrincipal,
-          cause: 'manual', idempotencyKey, hop: 0 }, current => development.save(current.id, {
-          sessionId, taskId: request.taskId, baseRevision: request.baseRevision, configurationHash: studioConfigurationHash,
-          messages: session.messages.map(({ id, text }) => ({ id, text })),
-        }));
+          cause: 'manual', idempotencyKey, hop: 0 }, current => {
+          if (request.baseRevision) context.pin(request.taskId, current.id);
+          development.save(current.id, {
+            sessionId, taskId: request.taskId, baseRevision: request.baseRevision, configurationHash: choice.hash,
+            modelPolicyRevision: policies.read(studioTaskId).revision,
+            kind: session.target.kind, messages: session.messages.map(({ id, text }) => ({ id, text })),
+          });
+        });
         drain();
         return { run: result.run };
       },
@@ -639,7 +921,7 @@ export async function createReadingApp(options: {
     },
     run(idempotencyKey) {
       const result = control.startRun({ taskId: readingTaskId, triggerId: 'web', principal: localPrincipal,
-        cause: 'manual', idempotencyKey, hop: 0 });
+        cause: 'manual', idempotencyKey, hop: 0 }, run => { context.pin(readingTaskId, run.id); });
       drain();
       if (result.disposition !== 'duplicate') observe(result.run.id);
       return result;
@@ -650,8 +932,15 @@ export async function createReadingApp(options: {
       const collection = isCollection && briefings.newsCollection(id);
       const editorRunId = collection && collection.configurationHash ? briefings.editorRun(id) : undefined;
       return { run, events: control.events(id), edition: readings.edition(id), observerFailures,
+        ...(agentIds.has(run.taskId) && { agent: agents.evidence(run) }),
+        ...((run.state === 'succeeded' || run.state === 'failed') && run.principal === localPrincipal && {
+          feedback: evolution.feedback(run.id) ?? null,
+        }),
         briefing: briefings.forRun(id), ...(collection && { newsSources: collection.sources,
           ...(collection.configurationHash && { newsEditorial: { runId: editorRunId } }) }) };
+    },
+    saveFeedback(id, input) {
+      return evolution.saveFeedback(recordedRun(id), input);
     },
     cancel(id, input) {
       recordedRun(id);
@@ -696,6 +985,29 @@ export async function createReadingApp(options: {
     add(url: string, title?: string, section?: ReadingSection) {
       store.transaction(() => readings.add(url, at(), title, section));
     },
+    searchWechat(query) {
+      return searchWechatAccounts(readings.wechatAccounts(), query);
+    },
+    async importWechat(input) {
+      const articleUrl = wechatOriginal(input.url);
+      if (!articleUrl) throw new DomainError('INVALID_INPUT', '请粘贴微信公众号文章原文的 HTTPS 链接');
+      const known = publicWechatDirectory.find(account => account.articleUrl === articleUrl);
+      const previous = readings.wechatAccounts().find(account => account.articleUrl === articleUrl);
+      const verified = known ?? previous ?? (!input.name ? await readWechatArticle(articleUrl) : undefined);
+      if (!verified && !input.name) throw new DomainError('INVALID_INPUT', '暂未读到公众号名称，请填写名称后导入');
+      const name = verified?.name ?? input.name!;
+      const id = verified?.id ?? 'manual-' + createHash('sha256').update(name.normalize('NFKC').toLowerCase()).digest('hex').slice(0, 24);
+      const articleTitle = input.title || verified?.articleTitle;
+      return store.transaction(() => {
+        const accounts = readings.wechatAccounts();
+        const old = accounts.find(account => account.articleUrl === articleUrl || account.id === id);
+        const account = old ?? { id, name, articleUrl, articleTitle, verified: verified?.verified ?? false, imported: true };
+        if (!old) readings.saveWechatAccount(account);
+        const articleId = readings.add(articleUrl, at(), articleTitle, 'wechat', account.name);
+        readings.associateWechatArticle(articleId, account.id);
+        return account;
+      });
+    },
   };
 
   return {
@@ -704,6 +1016,7 @@ export async function createReadingApp(options: {
       remindersTick();
       scheduleOffers();
       scheduleDream();
+      scheduleModules();
       drain();
       timer ??= setInterval(() => {
         drain();
@@ -711,6 +1024,7 @@ export async function createReadingApp(options: {
           remindersTick();
           scheduleOffers();
           scheduleDream();
+          scheduleModules();
         } catch (error) {
           errorHandler(error);
         }
@@ -723,6 +1037,7 @@ export async function createReadingApp(options: {
     async close() {
       closed = true;
       clearInterval(timer);
+      await dshWeb.close();
       await Promise.all(inFlight.values());
       try {
         await kernel.close();

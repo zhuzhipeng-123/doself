@@ -33,7 +33,8 @@ export function memoryRevisions(store: MemoryStore, now = () => new Date().toISO
     read,
     search(access: MemoryAccess, query = '', includeInactive = false) {
       const needle = query.trim().toLowerCase();
-      return store.heads(access).filter(value =>
+      const candidates = store.matchingHeads?.(access, needle) ?? store.heads(access);
+      return candidates.filter(value =>
         (includeInactive || value.status === 'active') && value.body.toLowerCase().includes(needle));
     },
     add(access: MemoryAccess, inputScope: unknown, input: unknown) {

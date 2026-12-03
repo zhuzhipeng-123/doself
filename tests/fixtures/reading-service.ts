@@ -2,11 +2,11 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { join } from 'node:path';
 
-export async function service(dir: string, sources?: string, taskModules?: string) {
+export async function service(dir: string, sources?: string, taskModules?: string, evolutionRules?: string) {
   const child = spawn(process.execPath, ['dist/src/bootstrap/start.js'], {
     cwd: process.cwd(),
     env: { ...process.env, DOSELF_PORT: '0', DOSELF_DB: join(dir, 'test.sqlite'), DOSELF_FEEDS_FILE: sources,
-      DOSELF_TASK_MODULES_FILE: taskModules },
+      DOSELF_TASK_MODULES_FILE: taskModules, DOSELF_EVOLUTION_RULES_FILE: evolutionRules },
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   const stopped = once(child, 'close');
@@ -21,10 +21,10 @@ export async function service(dir: string, sources?: string, taskModules?: strin
       child.once('close', code => { clearTimeout(timer); fail(new Error(`DoSelf exited ${code}: ${diagnostics}`)); });
       child.stdout.setEncoding('utf8').on('data', chunk => {
         output += chunk;
-        const match = /http:\/\/127\.0\.0\.1:\d+\/reading/.exec(output);
+        const match = /http:\/\/127\.0\.0\.1:\d+\//.exec(output);
         if (match) {
           clearTimeout(timer);
-          ready(match[0]);
+          ready(new URL('reading', match[0]).href);
         }
       });
     });

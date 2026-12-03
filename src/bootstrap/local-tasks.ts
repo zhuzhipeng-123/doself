@@ -46,15 +46,19 @@ export function prepareLocalTasks(modules: readonly LocalTaskModule[], reserved:
   for (const { plugin, tasks } of modules) {
     const manifest = parse(manifestSchema, plugin.manifest);
     plugins.push({ manifest, activate: scope => plugin.activate(scope) });
-    for (const { id, spec, input } of parse(z.array(localTaskSchema).max(32), tasks)) {
+    for (const { id, spec, input, daily } of parse(z.array(localTaskSchema).max(32), tasks)) {
       if (reserved(id) || loaded.has(id)) throw new DomainError('CONFLICT', `任务标识已占用: ${id}`);
       if (spec.steps.some(step => !manifest.provides.includes(step.capability))) {
         throw new DomainError('DENIED', `任务必须绑定本模块提供的能力: ${id}`);
       }
+      if (daily) {
+        try { new Intl.DateTimeFormat('en', { timeZone: spec.timezone }); }
+        catch { throw new DomainError('INVALID_INPUT', `定时任务时区无效: ${id}`); }
+      }
       const owner = { pluginId: manifest.id, version: manifest.version };
       loaded.set(id, owner);
       entries.push({ id, spec: { ...spec, settings: {
-        ...spec.settings, [localTaskBindingKey]: { ...owner, input: boundedTaskJson(input ?? null) },
+        ...spec.settings, [localTaskBindingKey]: { ...owner, input: boundedTaskJson(input ?? null), ...(daily && { daily }) },
       } } });
     }
   }

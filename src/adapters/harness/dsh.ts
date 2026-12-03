@@ -1,8 +1,9 @@
-import { mkdir, readFile, realpath, writeFile, copyFile, lstat } from 'node:fs/promises';
+import { mkdir, realpath, writeFile, copyFile, lstat } from 'node:fs/promises';
 import { join, resolve, basename } from 'node:path';
 import { DomainError, parse } from '../../contracts/index.js';
 import { z } from 'zod';
 import { runBoundedProcess } from '../process/bounded.js';
+import { inspectDshInstallation, requiredDshVersion as version } from './dsh-install.js';
 
 const protocol = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -26,7 +27,6 @@ const disabled = [
   'hmr', 'llm-deepseek', 'llm-pi-ai', 'session-title-llm', 'session-telemetry-otel',
   'agent-instructions', 'tool-bash', 'tool-pwsh', 'tool-web', 'tool-subagent',
 ];
-const version = '0.1.0-rc.6';
 
 export function parseNativeEvidence(stdout: string, sessionId: string) {
   const frames = stdout.split(/\r?\n/).filter(line => line.startsWith('{"doself":'))
@@ -51,15 +51,10 @@ export function parseNativeEvidence(stdout: string, sessionId: string) {
 /** Runs the local DSH transport with synthetic inputs and a deterministic model. */
 export async function runDshFixture(input: z.input<typeof request>, signal?: AbortSignal) {
   const options = parse(request, input);
-  if (!process.env.APPDATA && !process.env.DOSELF_DSH_DIR) throw new DomainError('MISSING_DEP', 'DSH install unavailable');
-  const install = resolve(process.env.DOSELF_DSH_DIR ?? join(process.env.APPDATA!, 'npm/node_modules/@deepseek-ai/dsh'));
-  let installed: { version?: string };
-  try {
-    installed = JSON.parse(await readFile(join(install, 'package.json'), 'utf8'));
-  } catch {
-    throw new DomainError('MISSING_DEP', 'DSH install unavailable');
-  }
-  if (installed.version !== version) throw new DomainError('INCOMPATIBLE', `DSH ${version} required`);
+  const installed = await inspectDshInstallation();
+  if (installed.availability === 'missing') throw new DomainError('MISSING_DEP', 'DSH install unavailable');
+  if (installed.availability === 'incompatible') throw new DomainError('INCOMPATIBLE', `DSH ${version} required`);
+  const install = installed.directory;
   const root = await realpath(options.root);
   const home = join(root, 'harness-home');
   const workspace = join(root, 'work');

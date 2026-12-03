@@ -47,7 +47,13 @@ it('T10 scope change retires old tasks and pending deliveries while preserving r
     customIssue = finish(custom);
   } finally { store.close(); }
 
-  const app = await createReadingApp({ filename, lockDigest: 'fixture', now, briefingHour: 9 });
+  const app = await createReadingApp({ filename, lockDigest: 'fixture', now, briefingHour: 9, offers: {
+    officialDomains: { fixture: ['provider.example'] }, minimumByUnit: {}, claims: [{
+      provider: 'fixture', campaignId: 'continuing-campaign', round: 'first', title: 'Configured offers fixture',
+      officialUrl: 'https://provider.example/offers', verifiedAt: instant, endsAt: '2026-12-08T02:00:00.000Z',
+      models: [], offerType: 'credit', unit: 'credits', amount: 10, eligibility: 'public', terms: 'Synthetic case', requiresPayment: false,
+    }],
+  } });
   const server = await serveReading(app, { port: 0, webRoot: resolve('web/reading') });
   try {
     const address = server.address();

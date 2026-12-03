@@ -3,6 +3,8 @@ import type { FormEvent } from 'react';
 import type { StudioSession, StudioTarget } from '../../src/contracts/studio.js';
 import type { Run } from '../../src/contracts/control.js';
 import { StudioReleases } from './StudioReleases.js';
+import { StudioAutomation } from './StudioAutomation.js';
+import { StudioEvolutionPlans } from './StudioEvolutionPlans.js';
 
 type Request = <T>(path: string, options?: RequestInit) => Promise<T>;
 const sessionKey = 'doself.studio.active-session';
@@ -10,6 +12,12 @@ const mention = /(?:^|\s)@([^@\r\n]*)$/u;
 const json = (body: unknown) => ({
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 });
+function rememberSession(id: string) {
+  sessionStorage.setItem(sessionKey, id);
+  const url = new URL(location.href);
+  url.searchParams.set('session', id);
+  history.replaceState({}, '', url);
+}
 
 export function Studio({ request, viewRun }: { request: Request; viewRun: (id: string) => void }) {
   const [active, setActive] = useState<StudioSession>();
@@ -22,6 +30,9 @@ export function Studio({ request, viewRun }: { request: Request; viewRun: (id: s
   const [developmentRun, setDevelopmentRun] = useState<string>();
   const [pollRun, setPollRun] = useState<string>();
   const [candidateRefresh, setCandidateRefresh] = useState(0);
+  const [draftOpen, setDraftOpen] = useState(false);
+  const [plansOpen, setPlansOpen] = useState(false);
+  const [evolutionRefresh, setEvolutionRefresh] = useState(0);
   const partial = mention.exec(text);
   const query = partial?.[1];
   const fail = (failure: unknown) => setError(failure instanceof Error ? failure.message : '保存失败，请重试。');
@@ -47,7 +58,8 @@ export function Studio({ request, viewRun }: { request: Request; viewRun: (id: s
   }, [pollRun, request]);
 
   useEffect(() => {
-    const saved = sessionStorage.getItem(sessionKey);
+    const linked = new URL(location.href).searchParams.get('session');
+    const saved = linked && /^[a-f0-9-]{36}$/.test(linked) ? linked : sessionStorage.getItem(sessionKey);
     if (!saved) return;
     const controller = new AbortController();
     request<StudioSession>(`/api/v1/studio/sessions/${encodeURIComponent(saved)}`, { signal: controller.signal })
@@ -76,17 +88,36 @@ export function Studio({ request, viewRun }: { request: Request; viewRun: (id: s
     try {
       const next = await request<StudioSession>('/api/v1/studio/sessions',
         json({ taskId: target.taskId, baseRevision: target.baseRevision }));
-      sessionStorage.setItem(sessionKey, next.id);
+      rememberSession(next.id);
       setActive(next);
       setText(text.replace(mention, '').trimEnd());
       setOptions([]);
       setStatus('');
       setDevelopmentRun(undefined);
+      setDraftOpen(false);
     } catch (reason) {
       fail(reason);
     } finally {
       setPending(false);
     }
+  }
+
+  async function createDraft(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    setPending(true);
+    setError('');
+    try {
+      const next = await request<StudioSession>('/api/v1/studio/drafts', json({
+        taskId: data.get('taskId'), title: data.get('title'), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      }));
+      rememberSession(next.id);
+      setActive(next);
+      setText('');
+      setDevelopmentRun(undefined);
+      setDraftOpen(false);
+    } catch (reason) { fail(reason); }
+    finally { setPending(false); }
   }
 
   async function develop() {
@@ -124,9 +155,23 @@ export function Studio({ request, viewRun }: { request: Request; viewRun: (id: s
   }
 
   return <section className="studio card" aria-label="任务工坊">
-    <h2>{active ? `正在修改 · ${active.target.title}` : '任务工坊'}</h2>
+    <h2>{active ? `${active.target.baseRevision ? '正在修改' : '正在新建'} · ${active.target.title}` : '任务工坊'}</h2>
+    <button type="button" className="quiet" disabled={pending || Boolean(pollRun)} onClick={() => setDraftOpen(value => !value)}>
+      {draftOpen ? '关闭新建表单' : '新建自动化'}
+    </button>
+    <button type="button" className="quiet" aria-expanded={plansOpen} onClick={() => setPlansOpen(value => !value)}>改进计划</button>
+    {plansOpen && <StudioEvolutionPlans request={request} onChange={() => setEvolutionRefresh(value => value + 1)} />}
+    {draftOpen && <form className="studio-policy" onSubmit={createDraft}>
+      <label htmlFor="studio-draft-title">任务名称</label>
+      <input id="studio-draft-title" name="title" required maxLength={100} />
+      <label htmlFor="studio-draft-id">任务标识</label>
+      <input id="studio-draft-id" name="taskId" required pattern="[a-z][a-z0-9\-]{0,79}" placeholder="daily-review" />
+      <button type="submit" className="run-button" disabled={pending}>创建草案</button>
+    </form>}
     {active && <>
-      <p className="studio-revision">任务 {active.target.taskId} · 基线修订 {active.target.baseRevision}</p>
+      <p className="studio-revision">任务 {active.target.taskId} · 基线修订 {active.target.baseRevision}
+        {active.target.taskId === 'reading' && <> · <a href="/reading">最新一期 ↗</a></>}
+      </p>
       <p className="studio-state">{active.status === 'model_ready' ? '可使用已配置的模型生成候选。' : '等待配置获准的模型。修改请求会保存在本机。'}</p>
       {active.messages.length > 0 && <ol className="studio-messages" aria-label="本次修改请求">
         {active.messages.map(message => <li key={message.id}>{message.text}</li>)}
@@ -159,5 +204,7 @@ export function Studio({ request, viewRun }: { request: Request; viewRun: (id: s
       <span role="status">{status}</span>
     </form>
     {active?.target.taskId === 'reading' && <StudioReleases key={`${active.id}:${candidateRefresh}`} request={request} session={active} />}
+    {active?.target.kind === 'automation' && <StudioAutomation key={`${active.id}:${candidateRefresh}`}
+      request={request} session={active} viewRun={viewRun} evolutionRefresh={evolutionRefresh} />}
   </section>;
 }

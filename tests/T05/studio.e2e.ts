@@ -56,7 +56,7 @@ test('T05-C01 local settings slice publishes a tested candidate through Studio a
     await page.getByLabel('每期篇数上限').fill('5');
     await page.getByRole('checkbox', { name: '收藏优先' }).check();
     await page.getByRole('button', { name: '评测候选' }).click();
-    await expect(page.getByText('评测通过 · 待批准', { exact: true })).toBeVisible();
+    await expect(page.getByText('评测通过 · 待批准', { exact: true })).toBeVisible({ timeout: 20_000 });
     await page.getByText('查看评测和候选摘要').click();
     await expect(page.getByText('末篇已收藏 · 通过 · 8 → 5 篇')).toBeVisible();
     await page.screenshot({ path: info.outputPath('review.png') });

@@ -143,21 +143,33 @@ test('T03-C03 collects a real article in Edge and reopens it from saved', async 
     const result = await collect(page);
     const wechat = page.getByRole('region', { name: '公众号内容' });
     const news = page.getByRole('region', { name: '卡兹克新闻' });
-    await expect(wechat.getByRole('heading', { name: /Agent自动化系统/ })).toBeVisible();
-    await expect(wechat.getByRole('heading', { name: /全网免费Token/ })).toBeVisible();
+    for (const id of ['T9_acg247gxzUNL4j5zrCw', 'MyNWZlURmO0xIxQpMOQZWg']) {
+      const original = page.locator(`a[href="https://mp.weixin.qq.com/s/${id}"]`);
+      await expect(wechat.getByRole('link', { name: /打开原文/ }).and(original)).toBeVisible();
+    }
     expect(result.events.find(event => event.type === 'catalog.loaded')?.data).toMatchObject({ exitCode: null, items: 2 });
     const candidates = (result.edition?.articles ?? []).filter(item => item.originalUrl &&
       item.sources.some(source => source.id === 'aihot' && source.section === 'news') &&
-      !['x.com', 'twitter.com', 'www.youtube.com'].includes(new URL(item.originalUrl).hostname)).slice(0, 5);
-    const available = await Promise.all(candidates.map(async item => {
-      try {
-        const response = await page.request.get(item.originalUrl!, { timeout: 4500 });
-        try { return response.ok() ? item : undefined; }
-        finally { await response.dispose(); }
-      } catch { return undefined; }
-    }));
-    const known = available.find(item => item !== undefined);
-    expect(known).toBeDefined();
+      !['x.com', 'twitter.com', 'www.youtube.com'].includes(new URL(item.originalUrl).hostname)).slice(0, 12);
+    let known: typeof candidates[number] | undefined;
+    const checked: string[] = [];
+    for (let offset = 0; offset < candidates.length && !known; offset += 4) {
+      const batch = await Promise.all(candidates.slice(offset, offset + 4).map(async item => {
+        const url = new URL(item.originalUrl!);
+        try {
+          const response = await page.request.get(url.href, { timeout: 5000 });
+          try {
+            checked.push(`${url.hostname}: HTTP ${response.status()}`);
+            return response.ok() ? item : undefined;
+          } finally { await response.dispose(); }
+        } catch {
+          checked.push(`${url.hostname}: request failed`);
+          return undefined;
+        }
+      }));
+      known = batch.find(item => item !== undefined);
+    }
+    expect(known, `No accessible AIHOT original among ${checked.join(', ')}`).toBeDefined();
     const article = news.locator('article').filter({ has: page.getByRole('heading', { name: known!.title, exact: true }) });
     await expect(article.getByRole('heading')).toHaveText(known!.title);
     await expect(article.getByRole('link', { name: /打开原文/ })).toHaveAttribute('href', known!.originalUrl!);

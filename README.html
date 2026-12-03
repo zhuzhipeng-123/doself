@@ -58,12 +58,12 @@
       <section class="main">
         <h2>在 Windows 启动</h2>
         <p>准备 Node.js 24.12.0、npm 和 Python 3.11。从 PowerShell 进入项目目录。</p>
-        <pre><code>git clone https://github.com/zhuzhipeng-123/doself.git
+        <pre><code>git clone --branch codex/studio-review https://github.com/zhuzhipeng-123/doself.git
 Set-Location doself
 npm ci
 npm run build
 npm run start</code></pre>
-        <p>打开终端打印的地址。默认是 <a href="http://127.0.0.1:4786/reading">127.0.0.1:4786/reading</a>，按 Ctrl+C 停止服务。</p>
+        <p>打开终端打印的工作台地址，默认是 <a href="http://127.0.0.1:4786/">127.0.0.1:4786</a>。阅读入口是 <a href="http://127.0.0.1:4786/reading">/reading</a>，按 Ctrl+C 停止服务。</p>
       </section>
       <section>
         <h2>试一篇文章</h2>
@@ -76,7 +76,8 @@ npm run start</code></pre>
       </section>
       <section class="full">
         <h2>数据与验证</h2>
-        <p>公众号栏目收录已核验的两篇文章和 AIHOT 精选中有公众号原文的条目，也可以粘贴新的公众号链接。默认数据库为 <code>data/doself.sqlite</code>，旧收藏和历史继续可查。阅读任务模型调用为 0。</p>
+        <p>在阅读页展开「搜索与导入公众号」。按名称、别名或公开账号标识可找到本机已导入及已核验的账号。可导入搜索结果，也可以粘贴微信「搜一搜」找到的文章原文。读取不到名称时填写公众号名称。导入会收藏对应原文，重启后仍可搜索。</p>
+        <p>公众号栏目也显示 AIHOT 精选中的公众号文章。默认数据库为 <code>data/doself.sqlite</code>。阅读任务模型调用为 0。</p>
         <pre><code>npm test
 npm run typecheck
 npm run test:e2e -- --grep T03</code></pre>
@@ -90,6 +91,8 @@ npm test -- tests/T15/harness-switch.test.ts</code></pre>
         <p>启动本机服务后，从另一个终端执行。运行、收藏和能力检查都能在网页回查。</p>
         <pre><code>npm run cli -- reading run --wait
 npm run cli -- reading list --section saved
+npm run cli -- reading wechat-search 卡兹克
+npm run cli -- reading wechat-import &lt;公众号原文链接&gt;
 npm run cli -- run get &lt;runId&gt;
 npm run cli -- capabilities list --kind cli
 npm run cli -- capabilities check fetch-feed@1 --wait

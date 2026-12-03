@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { studioModelSchema } from '../../src/adapters/models/openai-chat.js';
+import { agentModelSchema, studioModelSchema } from '../../src/adapters/models/openai-chat.js';
 import { createReadingApp } from '../../src/bootstrap/reading.js';
 
 type App = Awaited<ReturnType<typeof createReadingApp>>;
@@ -19,7 +19,7 @@ it.skipIf(process.env.DOSELF_CODEX_TEST !== '1')('T15 switches the studio from r
   const endpoint = 'https://doself-harness-switch.invalid/v1/chat/completions';
   const credentialEnv = 'DOSELF_HARNESS_SWITCH_FIXTURE_KEY';
   const fixtureCredential = randomUUID();
-  const requests = ['LOCAL_DSH_FRESH', 'LOCAL_CODEX_FRESH', 'LOCAL_CODEX_RESUMED'];
+  const requests = ['LOCAL_DSH_FRESH', 'LOCAL_CODEX_FRESH', 'LOCAL_CODEX_RESUMED', 'AGENT_DSH', 'AGENT_CODEX'];
   const model = { provider: 'local-fixture', model: 'synthetic-model', credentialEnv, endpoint,
     budgetId: 'harness-switch-fixture', authorizedTotalUnits: 12_000, guaranteedMaxUnits: 3000, maxOutputTokens: 100,
     authorizedToSendStudioRequests: true };
@@ -35,8 +35,9 @@ it.skipIf(process.env.DOSELF_CODEX_TEST !== '1')('T15 switches the studio from r
     const body = JSON.parse(String(init?.body));
     expect(body.model).toBe(model.model);
     expect(body.messages[0].content).toContain(marker);
+    const output = ordinal <= 3 ? { limit: ordinal + 2, savedFirst: true } : { answer: marker };
     return Response.json({ id: `fixture-receipt-${ordinal}`, model: model.model,
-      choices: [{ message: { content: JSON.stringify({ limit: ordinal + 2, savedFirst: true }) } }],
+      choices: [{ message: { content: JSON.stringify(output) } }],
       usage: { total_tokens: 50, prompt_tokens: 30, completion_tokens: 20 } });
   });
   const errors: string[] = [];
@@ -101,7 +102,13 @@ it.skipIf(process.env.DOSELF_CODEX_TEST !== '1')('T15 switches the studio from r
     await app.close();
     app = undefined;
 
-    app = await createReadingApp({ ...appOptions, studioModel: codex });
+    const agentTaskId = 'harness-agent';
+    const { provider, model: modelName, credentialEnv: credential, endpoint: address, maxOutputTokens,
+      guaranteedMaxUnits, authorizedTotalUnits } = model;
+    const agent = agentModelSchema.parse({ connection: { provider, model: modelName, credentialEnv: credential, endpoint: address,
+      maxOutputTokens, guaranteedMaxUnits, authorizedTotalUnits, budgetId: 'ordinary-agent-harness-fixture' },
+      authorizedTaskIds: [agentTaskId], defaultHarness: 'dsh', codexExecutable });
+    app = await createReadingApp({ ...appOptions, studioModel: codex, agentModel: agent });
     const resumed = await develop(app, session.id, 3, 'codex', true);
     expect(resumed.nativeId).toBe(fresh.nativeId);
     expect(resumed.evidence.run.revision).toBe(fresh.evidence.run.revision);
@@ -109,6 +116,24 @@ it.skipIf(process.env.DOSELF_CODEX_TEST !== '1')('T15 switches the studio from r
     expect(app.evidence(old.evidence.run.id)).toEqual(old.evidence);
     expect(app.evidence(fresh.evidence.run.id)).toEqual(fresh.evidence);
     expect(app.releases.list(session.id)).toEqual(expect.arrayContaining([old.candidate, fresh.candidate, resumed.candidate]));
+    app.tasks.createAgent({ taskId: agentTaskId, title: 'Native agent fixture', instruction: requests[3]! });
+    const dshRun = app.tasks.start(agentTaskId, 'agent-dsh').run;
+    await app.idle();
+    const dshAgent = app.evidence(dshRun.id);
+    expect(dshAgent).toMatchObject({ run: { revision: 1, state: 'succeeded', modelCalls: 1 },
+      agent: { execution: { harness: 'dsh' }, reply: { answer: requests[3] } } });
+    app.tasks.updateAgent(agentTaskId, { expectedRevision: 1, title: 'Native agent fixture', instruction: requests[4]!, harness: 'codex' });
+    const codexRun = app.tasks.start(agentTaskId, 'agent-codex').run;
+    await app.idle();
+    const codexAgent = app.evidence(codexRun.id);
+    expect(codexAgent).toMatchObject({ run: { revision: 2, state: 'succeeded', modelCalls: 1 },
+      agent: { execution: { harness: 'codex' }, reply: { answer: requests[4] } } });
+    for (const result of [dshAgent, codexAgent]) {
+      expect(result.events.find(event => event.type === 'harness.completed')).toMatchObject({ origin: 'harness',
+        evidenceRef: expect.stringMatching(/^[0-9a-f]{64}$/), data: { adapter: result.agent?.execution.harness, exitCode: 0 } });
+    }
+    expect(app.evidence(dshRun.id)).toEqual(dshAgent);
+    expect(received).toBe(5);
     expect(errors).toEqual([]);
     const output = process.env.DOSELF_HARNESS_SWITCH_EVIDENCE;
     if (output) {
@@ -118,7 +143,12 @@ it.skipIf(process.env.DOSELF_CODEX_TEST !== '1')('T15 switches the studio from r
         harnessEventId: harness?.eventId, harnessDigest: harness?.evidenceRef,
         candidateId: candidate?.id, candidateDigest: candidate?.digest,
       }));
-      await writeFile(output, JSON.stringify({ studioSessionId: session.id, fixtureCalls: received, runs }, null, 2), { flag: 'wx' });
+      const agentRuns = [dshAgent, codexAgent].map(result => {
+        const native = result.events.find(event => event.type === 'harness.completed');
+        return { runId: result.run.id, revision: result.run.revision, harness: result.agent?.execution.harness,
+          eventId: native?.eventId, evidenceRef: native?.evidenceRef, sessionId: native?.data.sessionId, modelCalls: result.run.modelCalls };
+      });
+      await writeFile(output, JSON.stringify({ studioSessionId: session.id, fixtureCalls: received, runs, agentRuns }, null, 2), { flag: 'wx' });
     }
   } finally {
     try {

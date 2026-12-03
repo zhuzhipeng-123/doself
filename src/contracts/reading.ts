@@ -56,6 +56,13 @@ export const feedResultSchema = z.strictObject({
 export type FeedResult = z.infer<typeof feedResultSchema>;
 export const readingSectionSchema = z.enum(['wechat', 'news']);
 export type ReadingSection = z.infer<typeof readingSectionSchema>;
+export type WechatAccount = {
+  id: string; name: string; articleUrl: string; articleTitle?: string; verified: boolean; imported: boolean;
+};
+export const wechatImportSchema = z.strictObject({
+  url: z.string().trim().min(1).max(4000), name: z.string().trim().max(100).optional(), title: z.string().trim().max(500).optional(),
+});
+export type WechatImport = z.infer<typeof wechatImportSchema>;
 export type FeedSource = { id: string; name: string; url: string; section?: ReadingSection; originalLinks?: boolean };
 export type SourceStatus = {
   source: FeedSource;
@@ -107,25 +114,42 @@ export type ReadingView = {
 };
 
 export interface ReadingHttpPort {
+  overview(): Promise<import('./overview.js').WorkspaceOverview>;
+  dshWeb: import('./dsh-web.js').DshWebPort;
+  modelPolicies: {
+    providers(): import('./models.js').ProviderReadiness[];
+    read(taskId: string): import('./models.js').TaskModelPolicy;
+    update(taskId: string, input: unknown): import('./models.js').TaskModelPolicy;
+  };
   studio: StudioPort;
+  studioAutomation: import('./studio.js').StudioAutomationPort;
   development: import('./studio.js').StudioDevelopmentPort;
   memory: import('./memory.js').MemoryHttpPort;
+  memoryRetriever: import('./memory.js').MemoryRetriever;
+  context: import('./context.js').ContextConfigurationPort;
+  evolution: Pick<import('./evolution.js').EvolutionService, 'prepare' | 'state' | 'listPlans' | 'setPlanActivation'>;
   briefings: import('./briefing.js').BriefingPort;
   dream: import('./dream.js').DreamPort;
   channels: import('./channel.js').ChannelPort;
   tasks: import('./tasks.js').TaskCatalogPort;
+  planner: import('./tasks.js').PlannerTaskPort;
   releases: import('./studio.js').StudioReleasePort;
   interactions(): InteractionView[];
   respond(id: string, input: Omit<Reply, 'principal' | 'interactionId'>): { runId: string; state: Run['state']; duplicate: boolean };
   view(): ReadingView;
   run(idempotencyKey: string): { run: Run; disposition: string };
   evidence(id: string): { run: Run; events: RunEvent[]; edition: Edition | null; observerFailures: number;
+    feedback?: import('./evolution.js').RunFeedback | null;
+    agent?: { execution: import('./agent-task.js').AgentExecution; reply: import('./agent-task.js').AgentReply | null };
     briefing?: import('./briefing.js').Briefing; newsEditorial?: { runId?: string };
     newsSources?: import('./briefing.js').NewsCollectionSource[] };
+  saveFeedback(id: string, input: import('./evolution.js').RunFeedbackInput): import('./evolution.js').RunFeedback;
   cancel(id: string, input: Pick<RunCommand, 'requestId' | 'expectedRevision'>): Run;
   events(id: string, cursor: number): { run: Run; events: RunEvent[] };
   capabilities(kind?: CapabilityKind, query?: string): CapabilityEntry[];
   checkCapability(id: string, idempotencyKey: string): { run: Run; disposition: string };
   update(action: ReadingAction): void;
   add(url: string, title?: string, section?: ReadingSection): void;
+  searchWechat(query: string): WechatAccount[];
+  importWechat(input: WechatImport): Promise<WechatAccount>;
 }

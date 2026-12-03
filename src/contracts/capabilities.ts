@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Run } from './control.js';
 
-export const capabilityKindSchema = z.enum(['cli', 'skill']);
+export const capabilityKindSchema = z.enum(['cli', 'skill', 'step']);
 export type CapabilityKind = z.infer<typeof capabilityKindSchema>;
 export type CapabilityEntry = {
   id: string;

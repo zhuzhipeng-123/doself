@@ -1,4 +1,7 @@
 import { expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { compileOffers } from '../../plugins/offers/catalog.js';
 import { createReadingApp } from '../../src/bootstrap/reading.js';
 import { offerModelSchema } from '../../src/adapters/models/openai-chat.js';
@@ -11,6 +14,29 @@ const published: OfferClaim = { provider: 'test-provider', campaignId: 'fixture-
   models: ['fixture-model'], offerType: 'credit', amount: 25, unit: 'USD', eligibility: 'public', terms: 'Fixture terms', requiresPayment: false };
 const config: OffersConfig = { officialDomains: { 'test-provider': ['provider.example'] }, minimumByUnit: { USD: 5 }, claims: [published] };
 const empty = async () => ({ status: 'empty' as const, items: [], httpStatus: 200, hash: null, exitCode: 0, error: null });
+
+it('preserves the last offers issue when a restart has no configured sources', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'doself-offer-no-sources-'));
+  const options = { filename: join(folder, 'offers.sqlite'), lockDigest: 'fixture', collect: empty, now: () => base };
+  let app = await createReadingApp({ ...options, offers: config });
+  try {
+    const issued = app.briefings.start('offers', 'configured').run;
+    await app.idle();
+    const previous = app.evidence(issued.id).briefing?.id;
+    expect(previous).toBeTruthy();
+    await app.close();
+    app = await createReadingApp(options);
+    const attempt = app.briefings.start('offers', 'missing-source').run;
+    await app.idle();
+    const failed = app.evidence(attempt.id);
+    expect(failed.run).toMatchObject({ state: 'failed', reason: 'MISSING_DEP', modelCalls: 0 });
+    expect(failed.briefing).toBeUndefined();
+    expect(app.briefings.list('offers').map(issue => issue.id)).toEqual([previous]);
+  } finally {
+    await app.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+});
 
 it('OFFER-01/02 preserve campaign revisions, time windows, eligibility and unit thresholds', () => {
   const before = compileOffers({ ...config, claims: [published, { ...published, verifiedAt: undefined, clueUrl: 'https://clue.example/a' },
